@@ -14,7 +14,7 @@
 - `retroai/ord/validator.py`: DuckDB schema migration/backfill, dual DRFP indexes, separate ORD/CbyD evidence tiers and route counts, combined scoring, CbyD spectator re-ranking, stereoselective lookup, and online ORD ingestion.
 - `retroai/ord/index_sync.py`: import-safe manifest validation, checksum-verified atomic CbyD index download, and transactional CbyD-only installation into the shared ORD database.
 - `retroai/ai/classifier.py`: offline RDKit family classification, concrete unvalidated condition/stoichiometry baselines, ORD/CbyD enrichment, Gemini citation sanitization, and explicit scenario-yield planning.
-- `retroai/ui/workbench.py`: ORD/CbyD telemetry plus Colab callbacks, route rendering, and empirical/scenario-yield ELN scaling.
+- `retroai/ui/workbench.py`: self-contained Colab controls and callbacks, dynamic Gemini model selection and live trace, SVG precursor DAG, in-place step replanning, provider evidence and route comparison, theoretical scale-up, and browser lab exports. Keep `invokeFunction` names exactly aligned with `output.register_callback`.
 - `retroai/ord/stereo_advisor.py`: stereochemical-control risk analysis, indexed CbyD precedents, and curated chiral-pool/auxiliary suggestions; `retroai/cbyd/advisor.py` preserves the previous import path.
 - `retroai/cbyd/parser.py`: CbyD step normalization, structured yield/condition parsing, spectator functional groups, and deterministic academic hazard flags.
 - `retroai/cbyd/ingest.py`: offline route JSON filtering/deduplication, `cbyd_reactions` persistence, and schema/versioned CbyD release metadata.
@@ -35,6 +35,7 @@
 - `tests/test_ord_validator.py`: offline ORD pipeline, migration, matching, persistence, and integration coverage; tests must not fetch live data.
 - `tests/test_index_sync.py`: offline manifest, checksum, atomic download, CbyD/ORD merge, fallback, and import-safety coverage for prebuilt indexes.
 - `tests/test_stoichiometry_and_exports.py`: offline molar and mass scaling, liquid volumes, V2000/RDfile round trips, and ELN rendering.
+- `tests/test_runtime.py`: import safety (including the UI), exact JavaScript/Python callback parity, live progress forwarding, route cards, scale-up, and exports with mocked Colab services.
 - `pyproject.toml`: canonical runtime and test dependencies; `requirements.txt` installs the editable project and repeats the explicit DRFP pin.
 - `Retrosynthesis_Agent.ipynb`: the Colab dependency/model setup and `launch_workbench()` entry points only.
 

@@ -5,7 +5,8 @@ import json
 import math
 import re
 import urllib.parse
-from collections import defaultdict
+from collections import Counter, defaultdict
+from graphlib import CycleError, TopologicalSorter
 from typing import Optional
 
 import IPython
@@ -36,19 +37,32 @@ from retroai.core.chem_utils import (
 )
 from retroai.core.config import (
     ACTIVE_GENAI_SETTINGS,
-    GEMINI_MODEL_CATALOG,
+    gemini_model_spec,
     get_process_ram_mb,
+    is_gemini_text_model,
     set_active_genai_settings,
 )
+from retroai.core.exporters import (
+    export_route_eln_html,
+    export_route_eln_markdown,
+    export_route_rdf,
+    export_route_smiles,
+    export_step_rxn,
+)
+from retroai.core.guardrails import route_precursor_graph
 from retroai.core.resolver import _resolve_chemical_identifier
 from retroai.core.schemas import StrategySummary, _clamp_safety_score, _clamp_step_yield
 from retroai.core.state import WorkbenchState
+from retroai.core.stoichiometry import calculate_step_stoichiometry
 from retroai.engine.aizynth import cleanup_aizynth_memory, register_custom_lab_stock
+from retroai.engine.gemini_models import fetch_available_gemini_models
 from retroai.engine.pipeline import (
+    _attach_step_evidence,
     annotate_route_strategy,
     compute_composite_route_score,
     deduplicate_retro_state,
     run_retrosynthesis_pipeline,
+    run_step_replan,
 )
 from retroai.ord.fingerprints import _parse_reaction_mols
 from retroai.ord.validator import ORDRetrosynthesisValidator, get_ord_validator
@@ -235,8 +249,8 @@ def _generate_strategy_header(target_smiles: str) -> dict:
     client = get_gemini_client()
     fallback = {
         "iupac_or_label": target_smiles,
-        "disconnection_analysis": "Strategic bond disconnections identified via USPTO neural template policy and validated against Open Reaction Database (ORD) precedents.",
-        "strategy": "Convergent/linear assembly from commercial ZINC building blocks prioritizing high-confidence ORD transformations, low HTE failure rates, and minimal protecting group steps.",
+        "disconnection_analysis": "Inspect each proposed disconnection and its ORD or Chemistry by Design precedent evidence.",
+        "strategy": "Compare route topology, starting-material coverage, and step guardrails before choosing a route.",
     }
     if client is None:
         return fallback
@@ -258,10 +272,6 @@ def _enrich_route_for_chemforge(route: dict, idx: int) -> dict:
     sm = route.get("starting_materials", {})
     total_leaves = max(1, sm.get("total_leaves", 1))
     in_stock = sm.get("in_stock_count", 0)
-    is_convergent = total_leaves >= 3 and n_steps >= 2
-    lls = int(route.get("lls_length") or max(
-        1, n_steps - (1 if is_convergent and n_steps >= 3 else 0)
-    ))
     avg_safe = float(route.get("avg_safety_score", 4.0))
     risk_cnt = int(route.get("selectivity_risk_count", 0))
     pg_cnt = sum(1 for s in steps if s.get("protecting_group_note", "None") != "None")
@@ -333,8 +343,6 @@ def _enrich_route_for_chemforge(route: dict, idx: int) -> dict:
         failures.append("No major chemoselectivity, HTE negative-data, or protecting-group conflicts detected.")
     return {
         "route_letter": chr(64 + idx) if idx <= 26 else str(idx),
-        "topology": "convergent" if is_convergent else "linear",
-        "lls": lls,
         "score_100": int(round(float(route.get("composite_score", 0.0)) * 100)),
         "ord_emp_score": ord_emp,
         "ord_conf_100": ord_conf_100,
@@ -577,7 +585,196 @@ def _render_step_procedure_html(step):
             "</details>")
 
 
-def _render_routes_html_from_results(res: dict, ord_validator: ORDRetrosynthesisValidator) -> str:
+_EVIDENCE_PROVIDERS = (("ORD", "ord_evidence"), ("Chemistry by Design (CbyD)", "cbyd_evidence"))
+
+
+def _step_evidence(step, key):
+    return step.get(key) or (step.get("ord_validation") or {}).get(key) or {}
+
+
+def _render_provider_evidence(step, label, key):
+    evidence = _step_evidence(step, key)
+    count = evidence.get("match_count", 0)
+    tier = evidence.get("tier", "unvalidated").capitalize()
+    status = f"{tier} · {count} matches" if evidence.get("available") else "Index unavailable"
+    citations = "".join(f"<li>{html.escape(ref)}</li>" for ref in evidence.get("citations", []))
+    yields = ", ".join(f"{value:g}%" for value in evidence.get("reported_yields", []))
+    details = (f"<ul>{citations}</ul>" if citations else "") + (
+        f"<div>Reported single-step yields: {yields}</div>" if yields else ""
+    )
+    return (f"<details class='cf-step-section'><summary>{label} Precedents · {status}</summary>"
+            f"{details or 'No single-step yields or citations available.'}</details>")
+
+
+def _guardrail_messages(route, step=None):
+    index = step["step_index"] if step is not None else None
+    warnings = [w for w in route.get("guardrail_warnings", []) if w.get("step_index") == index]
+    if step is not None:
+        warnings.extend(step.get("guardrail_warnings", []))
+    return list(dict.fromkeys(w["message"] for w in warnings))
+
+
+def _route_source(route):
+    return {"gemini": "Gemini Agent", "aizynth": "AiZynthFinder"}.get(route.get("source"), "Not reported")
+
+
+def _route_comparison_values(route):
+    steps = route["steps"]
+    stock = route["starting_materials"]
+    lls = route.get("lls_length", route.get("lls", len(steps)))
+    safety = route.get("avg_safety_score")
+    return {
+        "Source": _route_source(route),
+        "LLS vs. Total Steps": f"{lls} / {len(steps)}",
+        "Convergent": "Yes" if route.get("is_convergent") else "No",
+        "Stock Coverage": f"{stock['in_stock_count']} / {stock['total_leaves']}",
+        "ORD Precedent Count": sum(_step_evidence(s, "ord_evidence").get("match_count", 0) for s in steps),
+        "CbyD Precedent Count": sum(_step_evidence(s, "cbyd_evidence").get("match_count", 0) for s in steps),
+        "Guardrail Warning Count": len(_guardrail_messages(route)) + sum(len(_guardrail_messages(route, s)) for s in steps),
+        "Safety/Greenness Score": f"{safety:.2f} / 5" if safety is not None else "Not reported",
+    }
+
+
+def _render_route_comparison(routes):
+    if len(routes) < 2:
+        return ""
+    left = next((i for i, r in enumerate(routes) if r.get("source") == "gemini"), None)
+    right = next((i for i, r in enumerate(routes) if r.get("source") == "aizynth"), None)
+    if left is None or right is None:
+        left, right = 0, 1
+    def options(selected):
+        return "".join(
+            f"<option value='{i}' {'selected' if i == selected else ''}>Route {i + 1} · {_route_source(route)}</option>"
+            for i, route in enumerate(routes)
+        )
+
+    return f"""
+    <details class="cf-step-section" id="cf-route-compare" ontoggle="if (this.open) cfRenderComparison()">
+      <summary>Compare Routes</summary>
+      <div class="cf-action-row">
+        <label>Left route <select id="cf-compare-left" onchange="cfRenderComparison()">{options(left)}</select></label>
+        <label>Right route <select id="cf-compare-right" onchange="cfRenderComparison()">{options(right)}</select></label>
+      </div>
+      <div id="cf-compare-grid"></div>
+    </details>
+    """
+
+
+def _render_synthesis_tree(route, route_index):
+    """Lay out precursor-to-product edges and external reactants in SVG columns."""
+    steps = {step["step_index"]: step for step in route["steps"]}
+    try:
+        graph = route_precursor_graph(route["steps"])
+        order = list(TopologicalSorter(graph).static_order())
+    except (ValueError, CycleError) as exc:
+        return f"<p>Synthesis tree unavailable: {html.escape(str(exc))}</p>"
+
+    depths = dict.fromkeys(graph, 0)
+    for index in reversed(order):
+        for precursor in graph[index]:
+            depths[precursor] = max(depths[precursor], depths[index] + 1)
+    molecules = {i: _parse_reaction_mols(s["forward_smiles"]) for i, s in steps.items()}
+    products = {
+        i: tuple(map(_canonical_molecule_smiles, product))
+        for i, (_, product) in molecules.items()
+    }
+    stock = {
+        _canonical_molecule_smiles(mol): item["source"]
+        for item in route["starting_materials"]["precursors"]
+        if (mol := Chem.MolFromSmiles(item["smiles"])) is not None
+    }
+    colors = {"green": "Validated", "amber": "Analog / partial match", "red": "Unvalidated"}
+    layers = defaultdict(list)
+    edges = []
+    for index in sorted(graph):
+        depth = depths[index]
+        color = steps[index].get("validation_color")
+        color = color if color in colors else "red"
+        label = f"{'Target' if depth == 0 else 'Intermediate'} · Step {index}"
+        key = (index, "")
+        product = products[index][0] if products[index] else "Unparsed product"
+        layers[depth].append((key, label, product, colors[color], color))
+        reactants = Counter(_canonical_molecule_smiles(mol) for mol in molecules[index][0])
+        coproducts = Counter()
+        for precursor in graph[index]:
+            edges.append(((precursor, ""), key))
+            if products[precursor]:
+                primary, *others = products[precursor]
+                reactants[primary] -= 1
+                coproducts.update(others)
+        for smiles, count in sorted((reactants - coproducts).items()):
+            leaf = (index, smiles)
+            label = "Starting material" if count == 1 else f"Starting material ×{count}"
+            layers[depth + 1].append((leaf, label, smiles, stock.get(smiles, "Stock not reported"), "stock"))
+            edges.append((leaf, key))
+
+    if not layers:
+        return ""
+    width, height = 220 * len(layers), 68 * max(map(len, layers.values())) + 12
+    positions, nodes = {}, []
+    for depth, items in sorted(layers.items()):
+        for row, (key, label, smiles, status, color) in enumerate(items):
+            x = 10 + 220 * (len(layers) - depth - 1)
+            y = (height - 68 * len(items)) // 2 + 68 * row
+            positions[key] = (x, y + 26)
+            step_id = f"cf-route-{route_index}-step-{key[0]}"
+            title = html.escape(f"{label}: {smiles} ({status})")
+            short_smiles = html.escape(smiles if len(smiles) <= 25 else smiles[:22] + "…")
+            nodes.append(
+                f'<g class="cf-dag-node cf-dag-{color}" role="button" tabindex="0" aria-label="{title}" '
+                f'data-step="{step_id}" onclick="cfFocusStep(this)" '
+                'onkeydown="if (event.key === \'Enter\' || event.key === \' \') {event.preventDefault(); cfFocusStep(this)}">'
+                f'<title>{title}</title><rect x="{x}" y="{y}" width="178" height="52" rx="8"/>'
+                f'<text x="{x + 9}" y="{y + 17}">{label}</text>'
+                f'<text class="cf-dag-smiles" x="{x + 9}" y="{y + 36}">{short_smiles}</text></g>'
+            )
+    marker = f"cf-dag-arrow-{route_index}"
+    paths = []
+    for source, dest in edges:
+        x1, y1 = positions[source]
+        x2, y2 = positions[dest]
+        x1, x2 = x1 + 178, x2 - 4
+        mid = (x1 + x2) // 2
+        paths.append(f'<path d="M{x1} {y1} C{mid} {y1} {mid} {y2} {x2} {y2}" marker-end="url(#{marker})"/>')
+    legend = " ".join(f"<span class='cf-dag-{color}'>{label}</span>" for color, label in colors.items())
+    return (
+        '<details class="cf-step-section cf-synthesis-tree"><summary>Synthesis Tree</summary>'
+        f'<div class="cf-dag-legend">{legend}</div><div class="cf-table-scroll">'
+        f'<svg class="cf-dag" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+        'role="group" aria-label="Synthesis tree; follow arrows from starting materials to target">'
+        f'<defs><marker id="{marker}" viewBox="0 0 10 10" refX="9" refY="5" '
+        'markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z"/></marker></defs>'
+        f'<g class="cf-dag-edges">{"".join(paths)}</g>{"".join(nodes)}</svg></div></details>'
+    )
+
+
+def _render_step_controls():
+    return """
+    <details class="cf-step-section cf-replan">
+      <summary>Replan Step</summary>
+      <form class="cf-action-row" onsubmit="event.preventDefault(); cfReplanStep(this)">
+        <input name="instruction" aria-label="Replanning instruction" placeholder="How should the agent redesign this step?" required>
+        <button type="submit" class="cf-btn">Replan</button>
+      </form>
+      <div class="cf-action-result" role="status"></div>
+    </details>
+    <details class="cf-step-section">
+      <summary>Scale-Up Calculator</summary>
+      <p>Theoretical charges at 100% yield, using the reaction SMILES and the first reactant as limiting.
+         Unknown volumes are not estimated.</p>
+      <form class="cf-action-row" onsubmit="event.preventDefault(); cfCalculateStep(this)">
+        <label>Target product mass <input name="mass" type="number" step="any" required></label>
+        <select name="unit" aria-label="Target mass unit"><option>mg</option><option>g</option></select>
+        <button type="submit" class="cf-btn">Calculate</button>
+      </form>
+      <div class="cf-action-result" role="status"></div>
+    </details>
+    """
+
+
+def _render_routes_html_from_results(
+    res: dict, ord_validator: ORDRetrosynthesisValidator, *, card_index: int | None = None,
+) -> str:
     """Render route cards on demand without storing SVGs in the session state."""
     routes = res.get("routes", [])
     if not routes:
@@ -587,15 +784,23 @@ def _render_routes_html_from_results(res: dict, ord_validator: ORDRetrosynthesis
     scale_g = float(res.get("target_scale_grams", 1.0))
     used_model = res.get("genai_model") or ACTIVE_GENAI_SETTINGS.get("model", "gemini-3.8-flash")
     used_think = res.get("genai_thinking") or ACTIVE_GENAI_SETTINGS.get("thinking_level", "medium")
-    strat = _generate_strategy_header(target)
     cards_html = []
     for i, r in enumerate(routes, start=1):
+        if card_index is not None and card_index != i - 1:
+            continue
         cf = _enrich_route_for_chemforge(r, i)
+        comparison = _route_comparison_values(r)
         eln_plans = {plan["step"]["step_index"]: plan for plan in _scale_route_eln(r, target, scale_g)}
         pills_html = "".join(f"<span class='cf-metric-pill'>{k} <b>{v}</b></span>" for k, v in cf["metrics"].items())
-        fail_items = "".join(f"<li style='margin-bottom:4px;'>{f}</li>" for f in cf["failures"])
+        failures = [*cf["failures"], *(html.escape(message) for message in _guardrail_messages(r))]
+        fail_items = "".join(f"<li>{f}</li>" for f in failures)
         steps_html = []
         for st in r["steps"]:
+            index = st["step_index"]
+            evidence = "".join(_render_provider_evidence(st, *provider) for provider in _EVIDENCE_PROVIDERS)
+            warnings = _guardrail_messages(r, st)
+            risk_html = "".join(f"<li>{html.escape(message)}</li>" for message in warnings)
+            risk_html = f"<ul>{risk_html}</ul>" if risk_html else "No RDKit guardrail warnings."
             svg = mol_or_rxn_to_svg_html(st["forward_smiles"], width=480, height=120, label=f"Step {st['step_index']}: {st['reaction_name']}")
             key_step = (
                 "<span style='display:inline-block;background:#fef3c7;color:#92400e;border:1px solid #f59e0b;"
@@ -609,13 +814,15 @@ def _render_routes_html_from_results(res: dict, ord_validator: ORDRetrosynthesis
             copy_attrs = f"onclick='cfCopyStepELN(this)' data-eln='{html.escape(_eln_step_text(plan, markdown=False))}'" if plan else "disabled"
             copy_button = f"<button type='button' class='cf-btn cf-copy-eln' {copy_attrs}>📋 Copy Step ELN to Clipboard</button>"
             steps_html.append(
-                f"<div class='cf-step-box'>{svg}"
+                f"<div class='cf-step-box' id='cf-route-{i - 1}-step-{index}' data-step='{index}'>{svg}"
                 f"<div style='margin:4px 0;'>{key_step}</div>"
                 f"<div style='font-size:11px;color:#334155;margin-top:4px;'>"
                 f"<b>Primary conditions:</b> {html.escape(st['typical_conditions'])} · <b>Safety:</b> {_clamp_safety_score(st.get('safety_green_score'))}/5{swap}</div>"
-                f"{ord_panel_html}"
+                f"{evidence}{ord_panel_html}"
+                f"<details class='cf-step-section'><summary>Why might this fail? ({len(warnings)})</summary>{risk_html}</details>"
                 f"{_render_ranked_conditions_html(st)}{_render_step_procedure_html(st)}"
                 f"{_render_step_analytics_html(st['forward_smiles'])}"
+                f"{_render_step_controls()}"
                 f"<details class='cf-step-section'><summary>Scaled step ELN</summary>{eln}</details>{copy_button}</div>"
             )
         sm_badges = "".join(
@@ -623,20 +830,25 @@ def _render_routes_html_from_results(res: dict, ord_validator: ORDRetrosynthesis
             f"<code>{html.escape(p['smiles'])}</code> ({p['source']})</span>"
             for p in r["starting_materials"]["precursors"]
         )
-        pareto_badge = "<span class='cf-badge-green' style='background:#ccfbf1;color:#0f766e;border:1px solid #5eead4;margin-left:4px;'>⭐ PARETO</span>" if r.get("is_pareto_optimal") else ""
+        pareto_hidden = "" if r.get("is_pareto_optimal") else "hidden"
         solved_badge = "<span class='cf-badge-green'>🟢 SOLVED</span>" if r.get("is_solved") else "<span class='cf-badge-green' style='background:#fef2f2;color:#dc2626;'>🟡 PARTIAL</span>"
         key_badge = (
             f"<span style='background:#fff7ed;color:#c2410c;border:1px solid #fdba74;padding:2px 6px;"
             f"border-radius:4px;font-size:10px;font-weight:700;margin-left:4px;'>"
             f"⭐ {r.get('strategic_key_step_count', 0)} KEY</span>"
         )
+        step_options = "".join(f"<option>{step['step_index']}</option>" for step in r["steps"])
         cards_html.append(f"""
-        <div class="cf-route-card">
+        <div class="cf-route-card" id="cf-route-{i - 1}" data-route="{i - 1}"
+             data-comparison='{html.escape(json.dumps(comparison))}'>
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
             <div>
-              {solved_badge}{pareto_badge}{key_badge}
-              <strong style="font-size:14px;margin-left:6px;color:#0f172a;">Route {cf['route_letter']} — {r['step_count']} steps, {cf['topology']}</strong>
-              <span style="font-size:11px;color:#475569;margin-left:4px;">(LLS {cf['lls']} · Stock {r['starting_materials']['in_stock_count']}/{r['starting_materials']['total_leaves']} · Bottleneck: Step {cf['ord_bottleneck']})</span>
+              {solved_badge}<span class="cf-badge-green cf-pareto" {pareto_hidden}>⭐ PARETO</span>{key_badge}
+              <strong style="font-size:14px;margin-left:6px;color:#0f172a;">Route {cf['route_letter']}</strong>
+              <span class="cf-metric-pill">{comparison['Source']}</span>
+              <span class="cf-metric-pill">LLS vs. Total Steps: {comparison['LLS vs. Total Steps']}</span>
+              {"<span class='cf-metric-pill'>Convergent</span>" if r.get('is_convergent') else ""}
+              <span style="font-size:11px;color:#475569;margin-left:4px;">(Stock {comparison['Stock Coverage']} · Bottleneck: Step {cf['ord_bottleneck']})</span>
             </div>
             <div style="display:flex;gap:6px;align-items:center;">
               <div class="cf-score-pill" style="background:linear-gradient(135deg,#0d9488 0%,#0f766e 100%);" title="Multiplicative Route ORD Empirical Confidence Score (S_ORD) &amp; Geometric Step Mean">🔬 ORD S_route: {cf['ord_emp_score']:.3f} ({cf['ord_conf_100']}%)</div>
@@ -647,15 +859,32 @@ def _render_routes_html_from_results(res: dict, ord_validator: ORDRetrosynthesis
           {_render_complexity_sparkline_html(r)}
           <div class="cf-pill-grid">{pills_html}</div>
           <details class="cf-fail-details">
-            <summary>⚠ WHY MIGHT THIS FAIL? ({len(cf['failures'])})</summary>
+            <summary>⚠ WHY MIGHT THIS FAIL? ({len(failures)})</summary>
             <ul style="margin:6px 0 0 18px;padding:0;font-size:11px;color:#334155;">{fail_items}</ul>
           </details>
-          <div style="margin-top:8px;font-size:11px;font-weight:700;color:#0369a1;">RETROSYNTHETIC STEPS, ORD EMPIRICAL PRECEDENTS, EXPERIMENTAL PROCEDURES &amp; STARTING MATERIALS</div>
+          <details class="cf-step-section">
+            <summary>Export Route</summary>
+            <div class="cf-action-row">
+              <label>RXN step <select class="cf-export-step">{step_options}</select></label>
+              <button type="button" class="cf-btn" onclick="cfExportRoute(this, 'rxn')">Download .rxn</button>
+              <button type="button" class="cf-btn" onclick="cfExportRoute(this, 'rdf')">Download .rdf</button>
+              <button type="button" class="cf-btn" onclick="cfExportRoute(this, 'smiles')">Copy Canonical Reaction SMILES</button>
+              <button type="button" class="cf-btn" onclick="cfExportRoute(this, 'md')">Download Markdown ELN</button>
+              <button type="button" class="cf-btn" onclick="cfExportRoute(this, 'html')">Open Printable HTML ELN</button>
+            </div>
+            <div class="cf-action-result" role="status"></div>
+          </details>
+          {_render_synthesis_tree(r, i - 1)}
+          <div style="margin-top:8px;font-size:11px;font-weight:700;color:#0369a1;">RETROSYNTHETIC STEPS, EXPERIMENTAL PRECEDENTS &amp; STARTING MATERIALS</div>
           {''.join(steps_html)}
           <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;">{sm_badges}</div>
         </div>
         """)
 
+    if card_index is not None:
+        return "".join(cards_html)
+
+    strat = _generate_strategy_header(target)
     ram_now = get_process_ram_mb()
     ord_cnt = ord_validator.get_index_size()
     cbyd_cnt = getattr(ord_validator, "get_cbyd_index_size", lambda: 0)()
@@ -678,7 +907,7 @@ def _render_routes_html_from_results(res: dict, ord_validator: ORDRetrosynthesis
     header_html = f"""
     <div class="cf-strat-box">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
-        <div style="font-size:10px;font-weight:700;color:#0284c7;">TARGET · {html.escape(str(res.get('search_algorithm', 'RETROSTAR')).upper())} · MODE: {html.escape(rk_mode.upper())} ({len(routes)} ROUTES) · ORD INDEX: {ord_cnt:,} RXNS · CBYD INDEX: {cbyd_cnt:,} RXNS{pf_pill_html} · AI: {html.escape(used_model.upper())} ({html.escape(used_think.upper())}) · RAM: {ram_now} MB</div>
+        <div style="font-size:10px;font-weight:700;color:#0284c7;">TARGET · GEMINI-FIRST · MODE: {html.escape(rk_mode.upper())} ({len(routes)} ROUTES) · ORD INDEX: {ord_cnt:,} RXNS · CBYD INDEX: {cbyd_cnt:,} RXNS{pf_pill_html} · AI: {html.escape(used_model.upper())} ({html.escape(used_think.upper())}) · RAM: {ram_now} MB</div>
         <button class="cf-btn" style="padding:3px 9px;font-size:11px;" onclick="cfOpenAgentWithRoutes()">🤖 Discuss Routes in Chemist AI Agent</button>
       </div>
       <div style="font-size:13px;font-weight:600;margin:4px 0 6px 0;word-break:break-all;color:#0f172a;">{html.escape(strat.get('iupac_or_label', target))}</div>
@@ -687,24 +916,37 @@ def _render_routes_html_from_results(res: dict, ord_validator: ORDRetrosynthesis
       <div style="font-size:10px;font-weight:700;color:#0d9488;">STRATEGY</div>
       <div style="font-size:12px;color:#1e293b;">{html.escape(strat.get('strategy', ''))}</div>
     </div>
+    {_render_route_comparison(routes)}
     {''.join(cards_html)}
     """
     return header_html
 
 
-def _render_workbench(ord_validator: ORDRetrosynthesisValidator):
+def _workbench_models():
+    return [
+        {**gemini_model_spec(entry["model_id"]), **entry}
+        for entry in fetch_available_gemini_models()
+    ]
+
+
+def _render_workbench(ord_validator: ORDRetrosynthesisValidator, state: WorkbenchState):
     """Renders the Unified ChemForge Workbench and frees temporary build buffers."""
     ketcher_b64_html, _ = _ensure_ketcher_bundle()
     default_smi = "Cc1cn(-c2cc(NC(=O)c3ccc(C)c(Nc4nccc(-c5cccnc5)n4)c3)cc(C(F)(F)F)c2)cn1"
     init_ram_mb = get_process_ram_mb()
     init_ord_cnt = ord_validator.get_index_size()
     init_cbyd_cnt = getattr(ord_validator, "get_cbyd_index_size", lambda: 0)()
-    catalog_json = json.dumps(GEMINI_MODEL_CATALOG)
+    models = state.available_gemini_models
+    selected = state.selected_gemini_model
+    settings = ACTIVE_GENAI_SETTINGS
+    catalog_json = json.dumps({model["model_id"]: model for model in models}).replace("<", "\\u003c")
     model_options_html = "".join(
-        f'<option value="{m_id}" {"selected" if m_id == "gemini-3.8-flash" else ""}>{html.escape(spec["label"])}</option>'
-        for m_id, spec in GEMINI_MODEL_CATALOG.items()
+        f'<option value="{html.escape(model["model_id"])}" {"selected" if model["model_id"] == selected else ""}>'
+        f'{html.escape(model["display_name"])} ({html.escape(model["release_date"] or "date unavailable")})</option>'
+        for model in models
     )
-    default_summary = html.escape(GEMINI_MODEL_CATALOG["gemini-3.8-flash"]["summary"])
+    default_summary = html.escape(gemini_model_spec(selected)["summary"])
+    thinking = html.escape(settings["thinking_level"])
 
     unified_workbench_html = f"""
 <style>
@@ -929,6 +1171,31 @@ def _render_workbench(ord_validator: ORDRetrosynthesisValidator):
   .cf-step-section {{ margin-top: 6px; padding: 6px 8px; border: 1px solid #e2e8f0; border-radius: 6px; background: #fff; font-size: 11px; }}
   .cf-step-section summary {{ cursor: pointer; color: #0369a1; font-weight: 700; }}
   .cf-step-section[open] > summary {{ margin-bottom: 5px; }}
+  .cf-step-box.cf-step-highlight {{ outline: 2px solid #0284c7; outline-offset: -2px; background: #e0f2fe; }}
+  .cf-action-row, .cf-dag-legend {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; }}
+  .cf-action-row input[name="instruction"] {{ flex: 1 1 16rem; min-width: 0; }}
+  .cf-action-row input[name="mass"] {{ width: 5.5rem; }}
+  .cf-action-row .cf-btn {{ padding: 4px 8px; font-size: 11px; }}
+  .cf-action-result {{ overflow-wrap: anywhere; }}
+  .cf-action-error {{ color: #b91c1c; }}
+  .cf-table-scroll {{ overflow-x: auto; }}
+  .cf-workbench-table {{ width: 100%; border-collapse: collapse; text-align: left; }}
+  .cf-workbench-table th, .cf-workbench-table td {{ border: 1px solid #bae6fd; padding: 4px 6px; }}
+  .cf-workbench-table th {{ background: #f0f9ff; }}
+  .cf-trace:not([hidden]) {{ display: flex; gap: 5px; overflow-x: auto; margin: 6px 0; padding: 3px 1px; }}
+  .cf-trace .cf-metric-pill {{ white-space: nowrap; flex: none; }}
+  .cf-trace .cf-metric-pill:last-child {{ background: #bae6fd; }}
+  .cf-dag-node {{ cursor: pointer; }}
+  .cf-dag-node rect {{ fill: var(--node-bg, #f8fafc); stroke: var(--node-line, #64748b); }}
+  .cf-dag-node:hover rect, .cf-dag-node:focus rect {{ stroke-width: 3px; }}
+  .cf-dag-node text {{ fill: #0f172a; font-size: 13px; font-weight: 600; }}
+  .cf-dag-node .cf-dag-smiles {{ font: 11px monospace; }}
+  .cf-dag-edges path {{ fill: none; stroke: #64748b; stroke-width: 1.5px; }}
+  .cf-dag marker path {{ fill: #64748b; }}
+  .cf-dag-green {{ --node-bg: #dcfce7; --node-line: #15803d; }}
+  .cf-dag-amber {{ --node-bg: #fef3c7; --node-line: #a16207; }}
+  .cf-dag-red {{ --node-bg: #fee2e2; --node-line: #b91c1c; }}
+  .cf-dag-legend span {{ background: var(--node-bg); border: 1px solid var(--node-line); border-radius: 4px; padding: 2px 5px; }}
   .cf-condition-card {{ padding: 6px 8px; margin-top: 5px; border-left: 3px solid #bae6fd; background: #f8fafc; }}
   .cf-verbatim {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
   .cf-copy-eln {{ margin-top: 6px; }}
@@ -1006,19 +1273,20 @@ def _render_workbench(ord_validator: ORDRetrosynthesisValidator):
     <div class="cf-model-bar">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;font-size:10.5px;font-weight:800;color:#0369a1;">
         <span>🧠 GLOBAL GOOGLE GENAI MODEL &amp; THINKING LEVEL (APPLIES TO ALL TABS)</span>
-        <span id="cf-active-model-pill" style="background:#ccfbf1;color:#0f766e;padding:1px 7px;border-radius:10px;font-size:10px;">gemini-3.8-flash · medium</span>
+        <span id="cf-active-model-pill" style="background:#ccfbf1;color:#0f766e;padding:1px 7px;border-radius:10px;font-size:10px;">{html.escape(selected)} · {thinking}</span>
       </div>
       <div class="cf-model-row">
         <div>
+          <label for="cf-global-model">Gemini Model</label>
           <select id="cf-global-model" class="cf-model-select" onchange="cfOnModelChange(true)">
             {model_options_html}
           </select>
+          <button id="cf-refresh-models" type="button" class="cf-chip" onclick="cfRefreshModels()">Refresh Models</button>
+          <span id="cf-model-status" role="status"></span>
         </div>
         <div>
           <select id="cf-global-thinking" class="cf-model-select" onchange="cfOnThinkingChange()">
-            <option value="low">Thinking: Low (Fast)</option>
-            <option value="medium" selected>Thinking: Medium (Balanced)</option>
-            <option value="high">Thinking: High (Deep)</option>
+            <option value="{thinking}" selected>Thinking: {thinking.capitalize()}</option>
           </select>
         </div>
       </div>
@@ -1037,6 +1305,11 @@ def _render_workbench(ord_validator: ORDRetrosynthesisValidator):
 
     <!-- TAB 1: SYNTHESIS + INLINE SEARCH CONFIGURATION -->
     <div id="cf-panel-synthesis">
+      <div class="cf-cfg-item" style="margin-bottom:8px;">
+        <label for="cfg-constraints">Natural-Language Constraints</label>
+        <input id="cfg-constraints" placeholder="e.g., avoid azides, prefer Suzuki or amide coupling, process-friendly solvents" />
+        <label><input type="checkbox" id="cfg-aizynth-backup" style="width:auto;" /> Include AiZynthFinder (MCTS/Retro*) as backup / alternative routes</label>
+      </div>
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
         <div style="display:flex;gap:5px;align-items:center;font-size:11px;flex-wrap:wrap;">
           <b style="color:#0369a1;">RANK BY:</b>
@@ -1055,7 +1328,7 @@ def _render_workbench(ord_validator: ORDRetrosynthesisValidator):
         <summary style="cursor:pointer;font-size:11px;font-weight:700;color:#0284c7;margin-bottom:6px;">⚙️ Search, ORD Parquet Shard Sync &amp; Scoring Settings</summary>
         <div class="cf-cfg-grid">
           <div class="cf-cfg-item">
-            <label>Search Algorithm</label>
+            <label>AiZynthFinder Search Algorithm (backup only)</label>
             <select id="cfg-algo">
               <option value="retrostar" selected>Retro* (AND-OR Best-First)</option>
               <option value="mcts">MCTS (Monte Carlo Tree Search)</option>
@@ -1069,19 +1342,19 @@ def _render_workbench(ord_validator: ORDRetrosynthesisValidator):
             </select>
           </div>
           <div class="cf-cfg-item">
-            <label>Search Time Limit (sec)</label>
+            <label>AiZynthFinder Time Limit (sec)</label>
             <select id="cfg-time">
               <option value="30">30s</option><option value="60">60s</option><option value="120" selected>120s</option><option value="300">300s</option>
             </select>
           </div>
           <div class="cf-cfg-item">
-            <label>Iteration Limit</label>
+            <label>AiZynthFinder Iteration Limit</label>
             <select id="cfg-iter">
               <option value="50">50</option><option value="100" selected>100</option><option value="200">200</option><option value="500">500</option>
             </select>
           </div>
           <div class="cf-cfg-item">
-            <label>Template Cutoff</label>
+            <label>AiZynthFinder Template Cutoff</label>
             <select id="cfg-cutoff">
               <option value="0.90">0.90 (Conservative)</option><option value="0.95">0.95 (Standard)</option><option value="0.995" selected>0.995 (Broad)</option>
             </select>
@@ -1105,13 +1378,14 @@ def _render_workbench(ord_validator: ORDRetrosynthesisValidator):
           </div>
           <div class="cf-cfg-item" style="display:flex;flex-direction:column;justify-content:center;gap:4px;">
             <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="cfg-first" style="width:auto;" /> Stop at First Solved</label>
-            <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="cfg-gemini" checked style="width:auto;" /> Gemini + ORD Grounding</label>
+            <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="cfg-gemini" checked style="width:auto;" /> Gemini Step Enrichment (planning always uses Gemini)</label>
             <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="cfg-common-stock" checked style="width:auto;" /> Treat Common Lab Reagents as On-Shelf</label>
           </div>
         </div>
       </details>
+      <div id="cf-agent-trace" class="cf-trace" role="log" aria-label="Live agent trace" hidden></div>
       <div id="cf-synthesis-out" style="font-size:12px;color:#475569;">
-        Draw or load your target molecule on the left, adjust any search settings above, and click <b>🚀 Plan Synthesis Route</b>. Every unique step is prefetched in parallel against the live Open Reaction Database API and validated in DuckDB for reaction-center similarity, HTE negative-data failure rates, grounded forward conditions, and a Route-Level <b>ORD Empirical Confidence Score</b>.
+        Draw or load a target and click <b>🚀 Plan Synthesis Route</b>. Gemini drafts routes first; RDKit checks the chemistry and RetroAI scores each route against available ORD and Chemistry by Design evidence.
       </div>
     </div>
 
@@ -1168,6 +1442,9 @@ def _render_workbench(ord_validator: ORDRetrosynthesisValidator):
 <script>
 window.cfRankMode = 'cro';
 window.cfModelCatalog = {catalog_json};
+let cfRouteBusy = false;
+let cfTraceSequence = 0;
+let cfActiveTrace = null;
 
 const THINKING_LABELS = {{
   minimal: "Thinking: Minimal (Fastest)",
@@ -1177,13 +1454,13 @@ const THINKING_LABELS = {{
   xhigh: "Thinking: XHigh (Max Frontier)"
 }};
 
-async function cfOnModelChange(resetToDefaultThinking) {{
+function cfRenderModel(resetToDefaultThinking) {{
   const mSel = document.getElementById("cf-global-model");
   const tSel = document.getElementById("cf-global-thinking");
   const sumEl = document.getElementById("cf-model-summary-text");
   const pillEl = document.getElementById("cf-active-model-pill");
   const modelId = mSel.value;
-  const spec = window.cfModelCatalog[modelId] || window.cfModelCatalog["gemini-3.8-flash"];
+  const spec = window.cfModelCatalog[modelId];
   const prevThinking = tSel.value;
   const supported = spec.supported_thinking || ["low", "medium", "high"];
   const targetThinking = resetToDefaultThinking
@@ -1198,9 +1475,36 @@ async function cfOnModelChange(resetToDefaultThinking) {{
 
   if (sumEl) sumEl.innerText = "ℹ️ " + spec.summary;
   if (pillEl) pillEl.innerText = `${{modelId}} · ${{tSel.value}}`;
+}}
+
+async function cfRefreshModels() {{
+  const select = document.getElementById("cf-global-model");
+  const status = document.getElementById("cf-model-status");
+  if (cfRouteBusy) return;
+  cfSetRouteBusy(true);
+  status.textContent = "Refreshing models…";
   try {{
-    await google.colab.kernel.invokeFunction("chemforge.set_model", [modelId, tSel.value], {{}});
-  }} catch (e) {{}}
+    const res = await google.colab.kernel.invokeFunction("chemforge.refresh_models", [select.value], {{}});
+    const data = res.data["application/json"];
+    if (data.error) throw new Error(data.error);
+    const previous = select.value;
+    window.cfModelCatalog = Object.fromEntries(data.models.map(spec => [spec.model_id, spec]));
+    select.replaceChildren(...data.models.map(spec => new Option(
+      `${{spec.display_name}} (${{spec.release_date || "date unavailable"}})`, spec.model_id
+    )));
+    select.value = data.selected;
+    cfRenderModel(select.value !== previous);
+    status.textContent = `${{data.models.length}} available`;
+  }} catch (err) {{
+    status.textContent = String(err);
+  }} finally {{
+    cfSetRouteBusy(false);
+  }}
+}}
+
+function cfOnModelChange(resetToDefaultThinking) {{
+  cfRenderModel(resetToDefaultThinking);
+  return cfOnThinkingChange();
 }}
 
 async function cfOnThinkingChange() {{
@@ -1209,8 +1513,12 @@ async function cfOnThinkingChange() {{
   const pillEl = document.getElementById("cf-active-model-pill");
   if (pillEl) pillEl.innerText = `${{mSel.value}} · ${{tSel.value}}`;
   try {{
-    await google.colab.kernel.invokeFunction("chemforge.set_model", [mSel.value, tSel.value], {{}});
-  }} catch (e) {{}}
+    const res = await google.colab.kernel.invokeFunction("chemforge.set_model", [mSel.value, tSel.value], {{}});
+    const data = res.data["application/json"];
+    if (data.error) throw new Error(data.error);
+  }} catch (err) {{
+    document.getElementById("cf-model-status").textContent = String(err);
+  }}
 }}
 
 (async function initKetcherFrame() {{
@@ -1247,7 +1555,7 @@ async function cfOnThinkingChange() {{
       clearInterval(timer);
     }}
   }}, 350);
-  cfOnModelChange(true);
+  cfRenderModel(false);
   cfSyncCanvas(false);
 }})();
 
@@ -1358,6 +1666,7 @@ async function cfSyncCanvas(lockSelected) {{
       ? `🔒 Locked ${{data.locked_atoms.length}} atoms`
       : "✅ Synced with Ketcher";
   }}
+  return data;
 }}
 
 async function cfLoadSingle() {{
@@ -1410,11 +1719,8 @@ function cfOpenAgentWithRoutes() {{
   if (btn) cfSwitchTab("agent", btn);
 }}
 
-async function cfCopyStepELN(button) {{
-  const text = button.dataset.eln;
-  const label = button.textContent;
+async function cfCopyText(text) {{
   let copied = false;
-  button.disabled = true;
   try {{
     await navigator.clipboard.writeText(text);
     copied = true;
@@ -1428,6 +1734,13 @@ async function cfCopyStepELN(button) {{
     try {{ copied = document.execCommand("copy"); }} catch (_) {{ /* Clipboard blocked in this frame. */ }}
     field.remove();
   }}
+  return copied;
+}}
+
+async function cfCopyStepELN(button) {{
+  const label = button.textContent;
+  button.disabled = true;
+  const copied = await cfCopyText(button.dataset.eln);
   button.textContent = copied ? "✓ Copied step ELN" : "Clipboard unavailable";
   setTimeout(() => {{ button.textContent = label; button.disabled = false; }}, 1600);
 }}
@@ -1436,6 +1749,214 @@ function cfSetRankMode(mode, btn) {{
   window.cfRankMode = mode;
   btn.parentElement.querySelectorAll(".cf-mode-pill").forEach(b => b.classList.remove("active"));
   btn.classList.add("active");
+}}
+
+function cfSetRouteBusy(busy) {{
+  cfRouteBusy = busy;
+  for (const id of ["cf-plan-btn", "cf-reclass-btn", "cf-global-model", "cf-global-thinking", "cf-refresh-models", "cf-agent-send-btn"]) {{
+    document.getElementById(id).disabled = busy;
+  }}
+  document.querySelectorAll("#cf-synthesis-out .cf-action-row button").forEach(button => button.disabled = busy);
+}}
+
+const cfTraceLabels = {{
+  gemini_planning: "Drafting routes with Gemini…",
+  gemini_replanning: "Replanning this step with Gemini…",
+  gemini_validation: "RDKit validating SMILES and route graph…",
+  gemini_repair: "Gemini repairing rejected SMILES or route edges…",
+  aizynth_backup: "Running optional AiZynthFinder backup…",
+  ord_validation: "Querying ORD precedents…",
+  cbyd_validation: "Querying Chemistry by Design and local ORD precedents…",
+  classification: "Classifying steps and assessing risks…",
+  scoring: "Scoring routes…"
+}};
+
+function cfStartTrace(message) {{
+  cfActiveTrace = ++cfTraceSequence;
+  const bar = document.getElementById("cf-agent-trace");
+  bar.replaceChildren();
+  bar.hidden = false;
+  window.cfPushTrace(cfActiveTrace, "preparing", message);
+  return cfActiveTrace;
+}}
+
+window.cfPushTrace = function(trace, stage, detail) {{
+  if (trace !== cfActiveTrace) return;
+  const bar = document.getElementById("cf-agent-trace");
+  const pill = document.createElement("span");
+  pill.className = "cf-metric-pill";
+  pill.textContent = cfTraceLabels[stage] || detail;
+  pill.title = detail;
+  bar.appendChild(pill);
+  bar.scrollLeft = bar.scrollWidth;
+}};
+
+function cfFinishTrace(trace, events, error) {{
+  if (trace !== cfActiveTrace) return;
+  if (events?.length) {{
+    document.getElementById("cf-agent-trace").replaceChildren();
+    for (const {{stage, detail}} of events) window.cfPushTrace(trace, stage, detail);
+  }}
+  if (error && events?.at(-1)?.stage !== "error") window.cfPushTrace(trace, "error", error);
+  cfActiveTrace = null;
+}}
+
+function cfFocusStep(node) {{
+  const step = document.getElementById(node.dataset.step);
+  if (!step) return;
+  step.closest(".cf-route-card").querySelector(".cf-step-highlight")?.classList.remove("cf-step-highlight");
+  step.classList.add("cf-step-highlight");
+  const drawer = step.querySelector(".cf-replan");
+  drawer.open = true;
+  drawer.querySelector("summary").focus({{preventScroll: true}});
+  step.scrollIntoView({{block: "center", behavior: "smooth"}});
+}}
+
+function cfRenderComparison() {{
+  const grid = document.getElementById("cf-compare-grid");
+  if (!grid) return;
+  const cards = ["left", "right"].map(side => {{
+    const route = document.getElementById("cf-compare-" + side).value;
+    return JSON.parse(document.getElementById("cf-route-" + route).dataset.comparison);
+  }});
+  const rows = Object.keys(cards[0]).map(metric => `<tr><th scope="row">${{cfEscapeHtml(metric)}}</th>
+    ${{cards.map(card => `<td>${{cfEscapeHtml(card[metric])}}</td>`).join("")}}</tr>`).join("");
+  grid.innerHTML = `<div class="cf-table-scroll"><table class="cf-workbench-table">
+    <thead><tr><th scope="col">Metric</th><th scope="col">Left route</th><th scope="col">Right route</th></tr></thead>
+    <tbody>${{rows}}</tbody></table></div>`;
+}}
+
+function cfActionStatus(target, text, error = false) {{
+  target.classList.toggle("cf-action-error", error);
+  target.textContent = text;
+}}
+
+async function cfReplanStep(form) {{
+  if (cfRouteBusy) return;
+  const instruction = form.elements.instruction.value.trim();
+  const result = form.nextElementSibling;
+  if (!instruction) {{
+    cfActionStatus(result, "Enter a replanning instruction.", true);
+    return;
+  }}
+  const card = form.closest(".cf-route-card");
+  const index = Number(form.closest(".cf-step-box").dataset.step);
+  const route = Number(card.dataset.route);
+  const model = document.getElementById("cf-global-model").value;
+  const thinking = document.getElementById("cf-global-thinking").value;
+  cfSetRouteBusy(true);
+  cfActionStatus(result, "Replanning step…");
+  const trace = cfStartTrace("Preparing step…");
+  try {{
+    const res = await google.colab.kernel.invokeFunction("chemforge.replan_step", [route, index, instruction, model, thinking, trace], {{}});
+    const data = res.data["application/json"];
+    cfFinishTrace(trace, data.agent_trace, data.error);
+    if (data.error) {{
+      cfActionStatus(result, data.error, true);
+      return;
+    }}
+    const treeOpen = Boolean(card.querySelector(".cf-synthesis-tree")?.open);
+    card.outerHTML = data.html;
+    const updatedCard = document.getElementById(`cf-route-${{route}}`);
+    const tree = updatedCard.querySelector(".cf-synthesis-tree");
+    if (tree) tree.open = treeOpen;
+    data.pareto.forEach((optimal, i) => document.querySelector(`#cf-route-${{i}} .cf-pareto`).hidden = !optimal);
+    document.querySelectorAll(`#cf-route-compare option[value="${{route}}"]`).forEach(option => {{
+      option.textContent = `Route ${{route + 1}} · ${{data.source}}`;
+    }});
+    if (document.getElementById("cf-route-compare")?.open) cfRenderComparison();
+    cfFocusStep({{dataset: {{step: `cf-route-${{route}}-step-${{index}}`}}}});
+  }} catch (err) {{
+    cfFinishTrace(trace, null, String(err));
+    cfActionStatus(result, String(err), true);
+  }} finally {{
+    cfSetRouteBusy(false);
+  }}
+}}
+
+async function cfCalculateStep(form) {{
+  if (cfRouteBusy) return;
+  const result = form.nextElementSibling;
+  const route = Number(form.closest(".cf-route-card").dataset.route);
+  const step = Number(form.closest(".cf-step-box").dataset.step);
+  cfSetRouteBusy(true);
+  cfActionStatus(result, "Calculating theoretical charges…");
+  try {{
+    const res = await google.colab.kernel.invokeFunction("chemforge.calculate_step", [
+      route, step, form.elements.mass.value, form.elements.unit.value
+    ], {{}});
+    const data = res.data["application/json"];
+    if (data.error) throw new Error(data.error);
+    result.innerHTML = data.html;
+  }} catch (err) {{
+    cfActionStatus(result, String(err), true);
+  }} finally {{
+    cfSetRouteBusy(false);
+  }}
+}}
+
+async function cfExportRoute(button, format) {{
+  if (cfRouteBusy) return;
+  const result = button.parentElement.nextElementSibling;
+  const route = Number(button.closest(".cf-route-card").dataset.route);
+  const step = format === "rxn" ? Number(button.parentElement.querySelector(".cf-export-step").value) : null;
+  const popup = format === "html" ? window.open("", "_blank") : null;
+  if (format === "html" && !popup) {{
+    cfActionStatus(result, "Allow pop-ups to open the printable ELN.", true);
+    return;
+  }}
+  if (popup) {{
+    popup.opener = null;
+    popup.document.body.textContent = "Preparing printable ELN…";
+  }}
+  cfSetRouteBusy(true);
+  cfActionStatus(result, "Preparing export…");
+  try {{
+    const res = await google.colab.kernel.invokeFunction("chemforge.export_route", [route, format, step], {{}});
+    const data = res.data["application/json"];
+    if (data.error) throw new Error(data.error);
+    if (popup) {{
+      popup.document.open();
+      popup.document.write(data.content);
+      popup.document.close();
+      const style = popup.document.createElement("style");
+      style.textContent = "@media print {{ #cf-print-eln {{ display: none; }} }}";
+      popup.document.head.appendChild(style);
+      const print = popup.document.createElement("button");
+      print.id = "cf-print-eln";
+      print.textContent = "Print / Save as PDF";
+      print.addEventListener("click", () => popup.print());
+      popup.document.body.prepend(print);
+      cfActionStatus(result, "Opened printable ELN.");
+    }} else if (format === "smiles") {{
+      if (await cfCopyText(data.content)) {{
+        cfActionStatus(result, "Canonical reaction SMILES copied.");
+      }} else {{
+        cfActionStatus(result, "Clipboard unavailable. Copy the selected SMILES manually.");
+        const field = document.createElement("textarea");
+        field.value = data.content;
+        field.readOnly = true;
+        field.setAttribute("aria-label", "Canonical reaction SMILES");
+        result.appendChild(field);
+        field.select();
+      }}
+    }} else {{
+      const url = URL.createObjectURL(new Blob([data.content], {{type: data.mime_type}}));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = data.filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      cfActionStatus(result, `Downloaded ${{data.filename}}`);
+    }}
+  }} catch (err) {{
+    popup?.close();
+    cfActionStatus(result, String(err), true);
+  }} finally {{
+    cfSetRouteBusy(false);
+  }}
 }}
 
 async function cfRefreshAgentStatus() {{
@@ -1452,98 +1973,60 @@ async function cfRefreshAgentStatus() {{
 }}
 
 async function cfRunSynthesis() {{
-  await cfSyncCanvas(false);
-  const smi = document.getElementById("cf-smiles-box").value.trim();
-  const timeLimitSec = parseInt(document.getElementById("cfg-time").value, 10) || 120;
-  const maxIter = parseInt(document.getElementById("cfg-iter").value, 10) || 100;
-  const algoLabel = document.getElementById("cfg-algo").value === "mcts" ? "MCTS" : "Retro*";
-  const useGem = document.getElementById("cfg-gemini").checked;
-  const selModel = document.getElementById("cf-global-model").value;
-  const selThinking = document.getElementById("cf-global-thinking").value;
-  const estTotalSec = Math.min(timeLimitSec + (useGem ? 25 : 15), Math.max(30, Math.round(timeLimitSec * 0.65) + (useGem ? 20 : 15)));
-  const cfg = {{
-    rank_mode: window.cfRankMode,
-    algorithm: document.getElementById("cfg-algo").value,
-    max_steps: parseInt(document.getElementById("cfg-steps").value, 10),
-    time_limit: timeLimitSec,
-    iteration_limit: maxIter,
-    cutoff: parseFloat(document.getElementById("cfg-cutoff").value),
-    scale_grams: parseFloat(document.getElementById("cfg-scale").value || "1.0"),
-    max_routes: parseInt(document.getElementById("cfg-max-routes").value || "8", 10),
-    exclude_reactions: document.getElementById("cfg-exclude").value,
-    return_first: document.getElementById("cfg-first").checked,
-    use_gemini: useGem,
-    use_common_lab_reagents: document.getElementById("cfg-common-stock").checked,
-    genai_model: selModel,
-    genai_thinking: selThinking,
-    lock_smarts: document.getElementById("cf-lock-smarts").value.trim()
-  }};
+  if (cfRouteBusy) return;
+  cfSetRouteBusy(true);
   const out = document.getElementById("cf-synthesis-out");
-  const planBtn = document.getElementById("cf-plan-btn");
-  const reclassBtn = document.getElementById("cf-reclass-btn");
-  if (planBtn) planBtn.disabled = true;
-  if (reclassBtn) reclassBtn.disabled = true;
-  out.innerHTML = `
-    <div class="cf-progress-card">
-      <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:700;">
-        <span id="cf-prog-stage" style="color:#38bdf8;">⚡ Running ${{algoLabel}} Tree Search (USPTO + ZINC Stock + Online ORD Validator)...</span>
-        <span id="cf-prog-pct" style="color:#2dd4bf;font-family:monospace;font-size:13px;">0%</span>
-      </div>
-      <div class="cf-progress-track"><div id="cf-prog-fill" class="cf-progress-fill" style="width:2%;"></div></div>
-      <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#94a3b8;font-family:monospace;">
-        <span id="cf-prog-elapsed">Elapsed: 0s</span>
-        <span id="cf-prog-eta">Est. remaining: ~${{estTotalSec}}s (Max cap: ${{timeLimitSec}}s)</span>
-      </div>
-    </div>
-  `;
-  const startMs = Date.now();
-  const progTimer = setInterval(() => {{
-    const elapsedSec = Math.floor((Date.now() - startMs) / 1000);
-    const fillEl = document.getElementById("cf-prog-fill");
-    const pctEl = document.getElementById("cf-prog-pct");
-    const elapEl = document.getElementById("cf-prog-elapsed");
-    const stageEl = document.getElementById("cf-prog-stage");
-    if (!fillEl) return;
-    let ratio = elapsedSec / estTotalSec;
-    let pct = ratio < 0.85 ? Math.min(85, Math.round(ratio * 100)) : Math.min(96, 85 + Math.round((1 - Math.exp(-(elapsedSec - estTotalSec * 0.85) / 15)) * 11));
-    fillEl.style.width = pct + "%";
-    pctEl.innerText = pct + "%";
-    elapEl.innerText = `Elapsed: ${{elapsedSec}}s`;
-    if (elapsedSec < estTotalSec * 0.65) {{
-      stageEl.innerText = `⚡ Exploring ${{algoLabel}} disconnection tree (up to ${{maxIter}} iterations)...`;
-    }} else if (elapsedSec < estTotalSec * 0.65 + 4) {{
-      stageEl.innerText = `🌐 Parallel 16-thread online ORD API prefetch (matching reactants & products across 2M+ rxns)...`;
-    }} else {{
-      stageEl.innerText = useGem
-        ? `🔬 Grounding experimental procedures in live ORD precedents with ${{selModel}}...`
-        : `🔬 Computing ORD Empirical Confidence Scores & purging tree memory...`;
-    }}
-  }}, 500);
+  const trace = cfStartTrace("Preparing target…");
+  out.replaceChildren();
   try {{
-    const res = await google.colab.kernel.invokeFunction("chemforge.run_synthesis", [smi, JSON.stringify(cfg)], {{}});
-    clearInterval(progTimer);
+    const synced = await cfSyncCanvas(false);
+    if (synced.error) throw new Error(synced.error);
+    const value = id => document.getElementById(id).value;
+    const checked = id => document.getElementById(id).checked;
+    const smi = value("cf-smiles-box").trim();
+    const cfg = {{
+      rank_mode: window.cfRankMode,
+      algorithm: value("cfg-algo"),
+      max_steps: Number(value("cfg-steps")),
+      time_limit: Number(value("cfg-time")),
+      iteration_limit: Number(value("cfg-iter")),
+      cutoff: Number(value("cfg-cutoff")),
+      scale_grams: Number(value("cfg-scale") || "1.0"),
+      max_routes: Number(value("cfg-max-routes") || "8"),
+      exclude_reactions: value("cfg-exclude"),
+      return_first: checked("cfg-first"),
+      use_gemini: checked("cfg-gemini"),
+      use_common_lab_reagents: checked("cfg-common-stock"),
+      selected_gemini_model: value("cf-global-model"),
+      genai_thinking: value("cf-global-thinking"),
+      user_constraints: value("cfg-constraints").trim(),
+      use_aizynth_backup: checked("cfg-aizynth-backup"),
+      lock_smarts: value("cf-lock-smarts").trim()
+    }};
+    const res = await google.colab.kernel.invokeFunction("chemforge.run_synthesis", [smi, JSON.stringify(cfg), trace], {{}});
     const data = res.data["application/json"];
-    out.innerHTML = data.error ? `<div style="color:#dc2626;font-weight:600;">⚠️ ${{cfEscapeHtml(data.error)}}</div>` : data.html;
+    cfFinishTrace(trace, data.agent_trace, data.error);
+    if (data.error) {{
+      cfActionStatus(out, data.error, true);
+      return;
+    }}
+    out.innerHTML = data.html;
     cfUpdateRamBadge(data.ram_mb);
     cfUpdateOrdBadge(data.ord_index_size, data.ord_prefetch, data.cbyd_index_size || 0);
-    cfRefreshAgentStatus();
   }} catch (err) {{
-    clearInterval(progTimer);
-    out.innerHTML = `<div style="color:#dc2626;font-weight:600;">⚠️ Kernel error: ${{cfEscapeHtml(err)}}</div>`;
+    cfFinishTrace(trace, null, String(err));
+    cfActionStatus(out, String(err), true);
   }} finally {{
-    if (planBtn) planBtn.disabled = false;
-    if (reclassBtn) reclassBtn.disabled = false;
+    cfSetRouteBusy(false);
   }}
 }}
 
 async function cfReclassifyRoutes() {{
+  if (cfRouteBusy) return;
+  cfSetRouteBusy(true);
   const selModel = document.getElementById("cf-global-model").value;
   const selThinking = document.getElementById("cf-global-thinking").value;
   const out = document.getElementById("cf-synthesis-out");
-  const reclassBtn = document.getElementById("cf-reclass-btn");
-  const planBtn = document.getElementById("cf-plan-btn");
-  if (reclassBtn) reclassBtn.disabled = true;
-  if (planBtn) planBtn.disabled = true;
   document.getElementById("cfg-gemini").checked = true;
   const oldBanner = document.getElementById("cf-reclass-banner");
   if (oldBanner) oldBanner.remove();
@@ -1574,15 +2057,14 @@ async function cfReclassifyRoutes() {{
     if (banner) banner.remove();
     out.insertAdjacentHTML("afterbegin", `<div style="color:#dc2626;font-weight:600;margin-bottom:8px;">⚠️ Kernel error: ${{cfEscapeHtml(err)}}</div>`);
   }} finally {{
-    if (reclassBtn) reclassBtn.disabled = false;
-    if (planBtn) planBtn.disabled = false;
+    cfSetRouteBusy(false);
   }}
 }}
 
 async function cfSendAgentMsg() {{
+  if (cfRouteBusy) return;
   const inp = document.getElementById("cf-agent-input");
   const log = document.getElementById("cf-agent-log");
-  const sendBtn = document.getElementById("cf-agent-send-btn");
   const msg = inp.value.trim();
   if (!msg) return;
   inp.value = "";
@@ -1593,7 +2075,7 @@ async function cfSendAgentMsg() {{
   const waitId = "cf-wait-" + Date.now();
   log.insertAdjacentHTML("beforeend", `<div id="${{waitId}}" class="cf-msg-bot">⏳ <b>Chemist AI Agent</b> (<code>${{selModel}}</code> · <code>${{selThinking}}</code>) is analyzing ORD-validated routes &amp; running tools...</div>`);
   log.scrollTop = log.scrollHeight;
-  if (sendBtn) sendBtn.disabled = true;
+  cfSetRouteBusy(true);
   try {{
     const res = await google.colab.kernel.invokeFunction("chemforge.agent_chat", [msg, smi, selModel, selThinking], {{}});
     const data = res.data["application/json"];
@@ -1601,6 +2083,7 @@ async function cfSendAgentMsg() {{
     if (waitEl) waitEl.outerHTML = `<div class="cf-msg-bot">${{data.reply_html}}</div>`;
     if (data.updated_synthesis_html) {{
       document.getElementById("cf-synthesis-out").innerHTML = data.updated_synthesis_html;
+      document.getElementById("cf-agent-trace").hidden = true;
     }}
     cfUpdateRamBadge(data.ram_mb);
     cfRefreshAgentStatus();
@@ -1608,7 +2091,7 @@ async function cfSendAgentMsg() {{
     const waitEl = document.getElementById(waitId);
     if (waitEl) waitEl.outerHTML = `<div class="cf-msg-bot" style="color:#dc2626;">⚠️ Error: ${{cfEscapeHtml(err)}}</div>`;
   }} finally {{
-    if (sendBtn) sendBtn.disabled = false;
+    cfSetRouteBusy(false);
     log.scrollTop = log.scrollHeight;
   }}
 }}
@@ -1690,10 +2173,36 @@ def _format_agent_reply(reply_text: str) -> str:
 class _Workbench:
     """Keep state shared across callbacks for one workbench launch."""
 
-    def __init__(self, state: WorkbenchState, finder, ord_validator: ORDRetrosynthesisValidator):
+    def __init__(self, state: WorkbenchState, finder, ord_validator: ORDRetrosynthesisValidator, *, eval_js):
         self.state = state
         self.finder = finder
         self.ord_validator = ord_validator
+        self._eval_js = eval_js
+
+    def _progress_callback(self, trace_id):
+        if trace_id is None:
+            return None
+
+        def publish(stage, detail):
+            args = ", ".join(json.dumps(value).replace("<", "\\u003c") for value in (trace_id, stage, detail))
+            # Colab handles this request in the output frame without waiting for the kernel.
+            self._eval_js(f"window.cfPushTrace?.({args})", ignore_result=True)
+
+        return publish
+
+    def _route_at(self, route_index):
+        routes = self.state.latest_retro_results.get("routes", [])
+        if type(route_index) is not int or not 0 <= route_index < len(routes):
+            raise ValueError("Route not found. Plan a synthesis route first.")
+        return routes[route_index]
+
+    @staticmethod
+    def _step_at(route, step_index):
+        if type(step_index) is int:
+            for step in route["steps"]:
+                if step["step_index"] == step_index:
+                    return step
+        raise ValueError("Step not found in this route.")
 
     def _eln_route_plans(self, route_idx, target_scale_grams, assumed_step_yield, step_filter):
         res = self.state.latest_retro_results
@@ -1808,8 +2317,24 @@ class _Workbench:
         return "\n".join(lines)
 
     def _cb_set_genai_model(self, model_name: str, thinking_level: str = ""):
+        if not isinstance(model_name, str) or not is_gemini_text_model(model_name) or not isinstance(thinking_level, str):
+            return IPython.display.JSON({"error": "Select a valid Gemini text model."})
         info = set_active_genai_settings(model_name, thinking_level)
+        self.state.selected_gemini_model = info["model"]
         return IPython.display.JSON(info)
+
+    def _cb_refresh_models(self, selected: str = ""):
+        models = _workbench_models()
+        available_ids = {model["model_id"] for model in models}
+        if selected not in available_ids:
+            selected = models[0]["model_id"]
+            thinking = gemini_model_spec(selected)["default_thinking"]
+        else:
+            thinking = ACTIVE_GENAI_SETTINGS.get("thinking_level", "")
+        set_active_genai_settings(selected, thinking)
+        self.state.selected_gemini_model = selected
+        self.state.available_gemini_models = models
+        return IPython.display.JSON({"models": models, "selected": selected})
 
 
     def _cb_sync_ord_shards(self, num_shards: int = 1):
@@ -1885,16 +2410,21 @@ class _Workbench:
         })
 
 
-    def _cb_run_synthesis(self, smiles_str: str, config_json: str = "{}"):
+    def _cb_run_synthesis(self, smiles_str: str, config_json: str = "{}", trace_id: int | None = None):
         target = _extract_primary_smiles(smiles_str)
         if not target:
             return IPython.display.JSON({"error": "Load or draw a target molecule first."})
         try:
             ui_cfg = json.loads(config_json or "{}")
-        except Exception:
-            ui_cfg = {}
-        if ui_cfg.get("genai_model") or ui_cfg.get("genai_thinking"):
-            set_active_genai_settings(ui_cfg.get("genai_model"), ui_cfg.get("genai_thinking"))
+        except (TypeError, json.JSONDecodeError):
+            return IPython.display.JSON({"error": "Invalid synthesis settings."})
+        if not isinstance(ui_cfg, dict):
+            return IPython.display.JSON({"error": "Synthesis settings must be an object."})
+        model = ui_cfg.get("selected_gemini_model") or self.state.selected_gemini_model or ACTIVE_GENAI_SETTINGS["model"]
+        constraints = ui_cfg.get("user_constraints", "")
+        use_backup = ui_cfg.get("use_aizynth_backup", False)
+        if not isinstance(constraints, str) or type(use_backup) is not bool:
+            return IPython.display.JSON({"error": "Enter text constraints and choose whether to enable the backup planner."})
         mode_map = {
             "cro": "process_scaleup",
             "discovery": "medchem_fast",
@@ -1904,18 +2434,33 @@ class _Workbench:
         }
         rk_mode = mode_map.get(ui_cfg.get("rank_mode", "cro"), "balanced")
         excl_raw = ui_cfg.get("exclude_reactions", "")
-        excl_list = [x.strip() for x in excl_raw.split(",") if x.strip()] if isinstance(excl_raw, str) else list(excl_raw)
+        if not isinstance(excl_raw, str):
+            return IPython.display.JSON({"error": "Enter excluded reactions as comma-separated text."})
+        excl_list = [x.strip() for x in excl_raw.split(",") if x.strip()]
+        try:
+            search_limits = {
+                "max_transforms": int(ui_cfg.get("max_steps", 6)),
+                "time_limit": int(ui_cfg.get("time_limit", 120)),
+                "iteration_limit": int(ui_cfg.get("iteration_limit", 100)),
+                "cutoff_cumulative": float(ui_cfg.get("cutoff", 0.995)),
+                "max_routes": int(ui_cfg.get("max_routes", 10)),
+                "target_scale_grams": float(ui_cfg.get("scale_grams", 1.0)),
+            }
+        except (TypeError, ValueError, OverflowError):
+            return IPython.display.JSON({"error": "Enter numeric search limits and target scale."})
+        if any(not math.isfinite(value) or value <= 0 for value in search_limits.values()):
+            return IPython.display.JSON({"error": "Search limits and target scale must be finite and positive."})
+        model_result = self._cb_set_genai_model(model, ui_cfg.get("genai_thinking", "")).data
+        if model_result.get("error"):
+            return IPython.display.JSON(model_result)
+        self.state.user_constraints = constraints.strip()
+        self.state.use_aizynth_backup = use_backup
         params = self.state.retro_search_params
         params.update({
+            **search_limits,
             "search_algorithm": ui_cfg.get("algorithm", "retrostar"),
             "ranking_mode": rk_mode,
-            "max_transforms": int(ui_cfg.get("max_steps", 6)),
-            "time_limit": int(ui_cfg.get("time_limit", 120)),
-            "iteration_limit": int(ui_cfg.get("iteration_limit", 100)),
             "return_first": bool(ui_cfg.get("return_first", False)),
-            "cutoff_cumulative": float(ui_cfg.get("cutoff", 0.995)),
-            "max_routes": int(ui_cfg.get("max_routes", 10)),
-            "target_scale_grams": float(ui_cfg.get("scale_grams", 1.0)),
             "exclude_reaction_names": excl_list,
             "use_gemini": bool(ui_cfg.get("use_gemini", True)),
             "use_common_lab_reagents": bool(ui_cfg.get("use_common_lab_reagents", True)),
@@ -1934,12 +2479,18 @@ class _Workbench:
             target_scale_grams=params["target_scale_grams"],
             search_algorithm=params["search_algorithm"],
             use_gemini=params["use_gemini"],
+            use_aizynth_backup=use_backup,
+            user_constraints=self.state.user_constraints,
+            progress_callback=self._progress_callback(trace_id),
             state=self.state,
             ord_validator=self.ord_validator,
         )
         routes = res.get("routes", [])
         if not routes:
-            return IPython.display.JSON({"error": res.get("error") or "No routes satisfied the current constraints."})
+            return IPython.display.JSON({
+                "error": res.get("error") or "No routes satisfied the current constraints.",
+                "agent_trace": res.get("agent_trace", []),
+            })
         header_html = _render_routes_html_from_results(res, self.ord_validator)
         deduplicate_retro_state(self.state.latest_retro_results)
         ram_mb = cleanup_aizynth_memory(self.finder, trim_ipython_history=True, state=self.state)
@@ -1951,7 +2502,86 @@ class _Workbench:
             "cbyd_index_size": getattr(self.ord_validator, "get_cbyd_index_size", lambda: 0)(),
             "ord_prefetch": res.get("ord_prefetch_stats", {}),
             "ram_mb": ram_mb,
+            "agent_trace": res.get("agent_trace", []),
         })
+
+    def _cb_replan_step(self, route_index: int, step_index: int, instruction: str,
+                        model_name: str, thinking_level: str = "", trace_id: int | None = None):
+        try:
+            self._step_at(self._route_at(route_index), step_index)
+        except ValueError as exc:
+            return IPython.display.JSON({"error": str(exc)})
+        if not isinstance(instruction, str) or not instruction.strip():
+            return IPython.display.JSON({"error": "Enter a replanning instruction."})
+        model_result = self._cb_set_genai_model(model_name, thinking_level).data
+        if model_result.get("error"):
+            return IPython.display.JSON(model_result)
+        updated = run_step_replan(
+            route_index, step_index, instruction.strip(), state=self.state,
+            ord_validator=self.ord_validator, progress_callback=self._progress_callback(trace_id),
+        )
+        if updated.get("error"):
+            return IPython.display.JSON(updated)
+        res = self.state.latest_retro_results
+        return IPython.display.JSON({
+            "html": _render_routes_html_from_results(res, self.ord_validator, card_index=route_index),
+            "agent_trace": res["agent_trace"],
+            "pareto": [bool(route.get("is_pareto_optimal")) for route in res["routes"]],
+            "source": _route_source(updated),
+        })
+
+    def _cb_calculate_step(self, route_index: int, step_index: int, mass: str, unit: str):
+        try:
+            step = self._step_at(self._route_at(route_index), step_index)
+            if unit not in ("g", "mg"):
+                raise ValueError("Select mg or g for the target mass.")
+            rows = calculate_step_stoichiometry(step["forward_smiles"], f"{mass} {unit}")
+        except ValueError as exc:
+            return IPython.display.JSON({"error": str(exc)})
+        fields = ("role", "name_or_smiles", "mw", "equivalents", "mmol", "mass_g", "mass_mg", "volume_ml")
+        head = "".join(f"<th scope='col'>{heading}</th>" for heading in _ELN_COLUMNS)
+        body = []
+        for row in rows:
+            cells = []
+            for field in fields:
+                value = row[field]
+                label = "-" if value is None else html.escape(value) if isinstance(value, str) else f"{value:.6g}"
+                cells.append(f"<td>{label}</td>")
+            body.append(f"<tr>{''.join(cells)}</tr>")
+        return IPython.display.JSON({
+            "html": f"<div class='cf-table-scroll'><table class='cf-workbench-table'>"
+                    f"<thead><tr>{head}</tr></thead><tbody>{''.join(body)}</tbody></table></div>",
+        })
+
+    def _cb_export_route(self, route_index: int, export_format: str, step_index: int | None = None):
+        try:
+            route = self._route_at(route_index)
+            filename = f"retroai-route-{route_index + 1}"
+            if export_format == "rxn":
+                step = self._step_at(route, step_index)
+                content = export_step_rxn(step["forward_smiles"])
+                filename += f"-step-{step_index}.rxn"
+                mime_type = "chemical/x-mdl-rxnfile"
+            elif export_format == "rdf":
+                content = export_route_rdf(route)
+                filename += ".rdf"
+                mime_type = "chemical/x-mdl-rdfile"
+            elif export_format == "smiles":
+                content = export_route_smiles(route)
+                filename += ".smi"
+                mime_type = "text/plain"
+            elif export_format in ("md", "html"):
+                route = {**route, "target_smiles": self.state.latest_retro_results.get("target_smiles")}
+                if export_format == "md":
+                    content, mime_type = export_route_eln_markdown(route), "text/markdown"
+                else:
+                    content, mime_type = export_route_eln_html(route), "text/html"
+                filename += f".{export_format}"
+            else:
+                raise ValueError("Unsupported route export format.")
+        except ValueError as exc:
+            return IPython.display.JSON({"error": str(exc)})
+        return IPython.display.JSON({"content": content, "filename": filename, "mime_type": mime_type})
 
 
     def _cb_reclassify_routes(self, model_name: str = "", thinking_level: str = "", rank_mode_ui: str = ""):
@@ -1995,6 +2625,7 @@ class _Workbench:
                 cls_info = dict(step_lookup[_route_step_key(st)])
                 cls_info.pop("gemini_tag", None)
                 st.update(cls_info)
+                _attach_step_evidence(st)
 
             ord_route_eval = self.ord_validator.score_route([s["forward_smiles"] for s in steps_data],
                                                        step_reports=[s["ord_validation"] for s in steps_data])
@@ -2341,12 +2972,17 @@ def launch_workbench() -> None:
     except ImportError as exc:
         raise RuntimeError("The interactive workbench requires Google Colab.") from exc
 
-    workbench = _Workbench(WorkbenchState(), None, get_ord_validator())
+    workbench = _Workbench(WorkbenchState(), None, get_ord_validator(), eval_js=output.eval_js)
+    workbench._cb_refresh_models(ACTIVE_GENAI_SETTINGS["model"])
     output.register_callback("chemforge.set_model", workbench._cb_set_genai_model)
+    output.register_callback("chemforge.refresh_models", workbench._cb_refresh_models)
     output.register_callback("chemforge.sync_ord_shards", workbench._cb_sync_ord_shards)
     output.register_callback("chemforge.load_id", workbench._cb_load_identifier)
     output.register_callback("chemforge.sync_canvas", workbench._cb_sync_ketcher_canvas)
     output.register_callback("chemforge.run_synthesis", workbench._cb_run_synthesis)
+    output.register_callback("chemforge.replan_step", workbench._cb_replan_step)
+    output.register_callback("chemforge.calculate_step", workbench._cb_calculate_step)
+    output.register_callback("chemforge.export_route", workbench._cb_export_route)
     output.register_callback("chemforge.reclassify_routes", workbench._cb_reclassify_routes)
     output.register_callback("chemforge.analyze_reaction", workbench._cb_analyze_reaction)
     output.register_callback("chemforge.structure_qa", workbench._cb_structure_qa)
@@ -2356,5 +2992,5 @@ def launch_workbench() -> None:
     output.register_callback("chemforge.agent_reset", workbench._cb_chemist_agent_reset)
     output.register_callback("chemforge.agent_status", workbench._cb_chemist_agent_status)
     output.register_callback("chemforge.free_memory", workbench._cb_free_memory)
-    _render_workbench(workbench.ord_validator)
+    _render_workbench(workbench.ord_validator, workbench.state)
     cleanup_aizynth_memory(workbench.finder, trim_ipython_history=True, state=workbench.state)
