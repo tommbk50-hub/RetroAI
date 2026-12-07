@@ -362,12 +362,33 @@ def test_funnel_rejects_same_product_transformation_and_unrelated_reactions(tmp_
     assert [record["ord_id"] for record in report["top_precedents"]] == ["amide-coupling"]
 
 
+def test_partial_functional_group_gate_is_amber(tmp_path, monkeypatch):
+    validator = ord_validator.ORDRetrosynthesisValidator(tmp_path / "partial.duckdb")
+    _insert_ord_record(validator, _ord_record("partial-oxidation", OXIDATION, 69))
+    monkeypatch.setattr(ord_validator, "_match_ord_gate", lambda *args: ("RDKit ΔFG match", 0.58))
+
+    report = validator.validate_step(OXIDATION)
+    assert report["validation_color"] == "amber"
+    assert report["ord_evidence"]["tier"] == "analog"
+    assert report["ord_evidence"]["match_count"] == 1
+    assert report["ord_evidence"]["reported_yields"] == [69.0]
+    assert validator.score_route([OXIDATION])["ord_validated_steps"] == 0
+
+
 def test_unvalidated_confidence_is_lower_than_documented_negative_data(tmp_path):
     validator = ord_validator.ORDRetrosynthesisValidator(tmp_path / "confidence.duckdb")
     unvalidated = validator.validate_step(OXIDATION, template_info={
         "retro_template": RETRO_TEMPLATE,
     })
     assert unvalidated["is_validated"] is False
+    assert unvalidated["validation_color"] == "red"
+    assert unvalidated["ord_evidence"]["available"] is True
+    assert unvalidated["ord_evidence"]["tier"] == "unvalidated"
+    assert unvalidated["ord_evidence"]["reported_yields"] == []
+    assert unvalidated["cbyd_evidence"] == {
+        "available": False, "tier": "unvalidated", "match_count": 0,
+        "top_precedents": [], "reported_yields": [], "citations": [],
+    }
     assert unvalidated["matched_smarts_label"] == "No verified match (Unvalidated)"
     assert unvalidated["step_ord_confidence"] == 0.20
     assert classifier.rdkit_classify_step(
@@ -381,6 +402,14 @@ def test_unvalidated_confidence_is_lower_than_documented_negative_data(tmp_path)
         OXIDATION, template_info={"retro_template": RETRO_TEMPLATE}
     )
     assert validated["is_validated"] is True
+    assert validated["validation_color"] == "green"
+    assert validated["ord_evidence"]["tier"] == "validated"
+    assert validated["ord_evidence"]["reported_yields"] == [0.0]
+    assert validated["cbyd_evidence"] == unvalidated["cbyd_evidence"]
+    summary = validator.score_route([OXIDATION, OXIDATION], step_reports=[unvalidated, validated])
+    assert summary["ord_validated_steps"] == 1
+    assert summary["cbyd_validated_steps"] == 0
+    assert summary["bottleneck_step_index"] == 1
     assert validated["hte_failure_rate_pct"] == 100.0
     assert validated["step_ord_confidence"] > unvalidated["step_ord_confidence"]
     assert classifier.rdkit_classify_step(

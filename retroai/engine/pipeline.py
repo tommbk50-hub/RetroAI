@@ -5,11 +5,12 @@ from typing import List, Optional
 
 from rdkit import Chem
 
-from retroai.ai.classifier import _classify_route_steps, _route_step_key, classify_step_strategy_role
+from retroai.ai.classifier import _classify_route_steps, _route_step_key, classify_step_strategy_role, rdkit_classify_step
 from retroai.core.chem_utils import _canonical_molecule_smiles, _extract_primary_smiles, rdkit_reaction_complexity
 from retroai.core.config import ACTIVE_GENAI_SETTINGS, get_process_ram_mb, set_active_genai_settings
 from retroai.core.guardrails import check_atom_balance, check_condition_compatibility, parse_molecule_smiles, route_graph_metrics
 from retroai.core.state import WorkbenchState
+from retroai.ord.stereo_advisor import advise_stereochemical_control
 from retroai.ord.validator import ORDRetrosynthesisValidator, get_ord_validator
 
 from .aizynth import (
@@ -19,7 +20,7 @@ from .aizynth import (
     configure_finder_runtime_stock,
     get_finder,
 )
-from .gemini_planner import ProgressCallback, canonical_route_key, plan_gemini_routes
+from .gemini_planner import ProgressCallback, canonical_route_key, plan_gemini_routes, replan_route_step
 from .stock import _common_lab_reagent_keys, summarize_starting_materials
 
 _LOG = logging.getLogger(__name__)
@@ -237,6 +238,51 @@ def compute_composite_route_score(route: dict, ranking_mode: str = "balanced") -
     return round(max(0.0, raw - risk_pen - hte_fail_pen - loop_pen), 4)
 
 
+def _attach_step_evidence(step: dict) -> None:
+    report = step["ord_validation"]
+    step.update({key: report[key] for key in ("ord_evidence", "cbyd_evidence", "validation_color") if key in report})
+
+
+def _score_enriched_route(route, steps, ord_validator, ranking_mode):
+    evidence_score = ord_validator.score_route(
+        [s["forward_smiles"] for s in steps], step_reports=[s["ord_validation"] for s in steps],
+    )
+    entry = {
+        "state_score": 0.0,
+        **route,
+        "step_count": len(steps),
+        "avg_safety_score": round(sum(s["safety_green_score"] for s in steps) / len(steps), 2),
+        "selectivity_risk_count": sum(
+            s.get("selectivity_warning", "None") != "None" or s.get("stereochemical_control_risk", "None") != "None"
+            for s in steps
+        ),
+        **{key: value for key, value in evidence_score.items() if key.startswith(("ord_", "cbyd_"))},
+        "ord_bottleneck_step": steps[evidence_score["bottleneck_step_index"] - 1]["step_index"],
+        "steps": steps,
+    }
+    annotate_route_strategy(entry)
+    entry["composite_score"] = entry["score"] = compute_composite_route_score(entry, ranking_mode)
+    return entry
+
+
+def _annotate_pareto_routes(routes: list[dict]) -> None:
+    for i, route in enumerate(routes):
+        optimal = not any(
+            other["step_count"] <= route["step_count"]
+            and other["avg_safety_score"] >= route["avg_safety_score"]
+            and other["state_score"] >= route["state_score"]
+            and other["ord_empirical_confidence"] >= route["ord_empirical_confidence"]
+            and (
+                other["step_count"] < route["step_count"]
+                or other["avg_safety_score"] > route["avg_safety_score"]
+                or other["state_score"] > route["state_score"]
+                or other["ord_empirical_confidence"] > route["ord_empirical_confidence"]
+            )
+            for j, other in enumerate(routes) if i != j
+        )
+        route["is_pareto_optimal"] = route["is_pareto"] = optimal
+
+
 def _search_aizynth_routes(
     target: str, *, state: WorkbenchState, algorithm: str, max_transforms: int,
     time_limit: int, iteration_limit: int, return_first: bool, cutoff_cumulative: float,
@@ -391,7 +437,7 @@ def run_retrosynthesis_pipeline(
     if all_steps:
         if ord_validator is None:
             ord_validator = get_ord_validator()
-        emit("ord_validation", f"Checking ORD evidence for {len(all_steps)} route step(s).")
+        emit("ord_validation", f"Checking ORD and CbyD evidence for {len(all_steps)} route step(s).")
         if state.retro_search_params.get("validate_ord", True):
             ord_prefetch_stats = ord_validator.batch_prefetch_online_ord(
                 list(dict.fromkeys(step["forward_smiles"] for step in all_steps)),
@@ -404,7 +450,7 @@ def run_retrosynthesis_pipeline(
         step_lookup = _classify_route_steps(all_steps, use_gemini, state=state, ord_validator=ord_validator)
 
     if unique_routes:
-        emit("scoring", "Scoring routes using stock, chemistry, and ORD evidence.")
+        emit("scoring", "Scoring routes using stock, chemistry, and ORD/CbyD evidence.")
     processed_routes = []
     for route in unique_routes.values():
         steps_data = []
@@ -428,6 +474,7 @@ def run_retrosynthesis_pipeline(
                 ))
                 enriched.update(source="aizynth", guardrail_warnings=step_warnings)
                 warnings.extend(dict(warning, step_index=step["step_index"]) for warning in step_warnings)
+            _attach_step_evidence(enriched)
             steps_data.append(enriched)
         else:
             if constraints and route["source"] == "aizynth":
@@ -435,59 +482,19 @@ def run_retrosynthesis_pipeline(
                     "code": "user_constraints_unverified",
                     "message": "AiZynthFinder does not enforce free-text user constraints.",
                 })
-            ord_route_eval = ord_validator.score_route(
-                [s["forward_smiles"] for s in steps_data], step_reports=[s["ord_validation"] for s in steps_data],
-            )
-            route_entry = {
-                "state_score": 0.0,
-                **route,
-                "guardrail_warnings": warnings,
-                "step_count": len(steps_data),
-                "avg_safety_score": round(sum(s["safety_green_score"] for s in steps_data) / len(steps_data), 2),
-                "selectivity_risk_count": sum(
-                    s.get("selectivity_warning", "None") != "None" or s.get("stereochemical_control_risk", "None") != "None"
-                    for s in steps_data
-                ),
-                "ord_empirical_confidence": ord_route_eval["ord_empirical_confidence"],
-                "ord_geometric_confidence": ord_route_eval["ord_geometric_confidence"],
-                "ord_confidence_100": ord_route_eval["ord_confidence_100"],
-                "ord_bottleneck_step": steps_data[ord_route_eval["bottleneck_step_index"] - 1]["step_index"],
-                "ord_mean_yield_pct": ord_route_eval["ord_mean_yield_pct"],
-                "ord_max_hte_fail_pct": ord_route_eval["ord_max_hte_fail_pct"],
-                "steps": steps_data,
-            }
-            annotate_route_strategy(route_entry)
-            route_entry["composite_score"] = compute_composite_route_score(route_entry, ranking_mode)
-            route_entry["score"] = route_entry["composite_score"]
-            processed_routes.append(route_entry)
+            processed_routes.append(_score_enriched_route(
+                {**route, "guardrail_warnings": warnings}, steps_data, ord_validator, ranking_mode,
+            ))
 
     processed_routes.sort(key=lambda x: (x["is_solved"], x["composite_score"]), reverse=True)
     processed_routes = processed_routes[:max_routes]
-    for i, r_i in enumerate(processed_routes):
-        dominated = False
-        for j, r_j in enumerate(processed_routes):
-            if i == j:
-                continue
-            if (
-                r_j["step_count"] <= r_i["step_count"]
-                and r_j["avg_safety_score"] >= r_i["avg_safety_score"]
-                and r_j["state_score"] >= r_i["state_score"]
-                and r_j.get("ord_empirical_confidence", 0.0) >= r_i.get("ord_empirical_confidence", 0.0)
-            ) and (
-                r_j["step_count"] < r_i["step_count"]
-                or r_j["avg_safety_score"] > r_i["avg_safety_score"]
-                or r_j["state_score"] > r_i["state_score"]
-                or r_j.get("ord_empirical_confidence", 0.0) > r_i.get("ord_empirical_confidence", 0.0)
-            ):
-                dominated = True
-                break
-        r_i["is_pareto_optimal"] = not dominated
-        r_i["is_pareto"] = not dominated
+    _annotate_pareto_routes(processed_routes)
 
     emit("complete", f"Returning {len(processed_routes)} ranked route(s).")
     result = {
         "target_smiles": canon_target,
         "ranking_mode": ranking_mode,
+        "max_transforms": max_transforms,
         "search_algorithm": algorithm,
         "is_solved": any(r["is_solved"] for r in processed_routes),
         "target_scale_grams": float(target_scale_grams),
@@ -506,3 +513,93 @@ def run_retrosynthesis_pipeline(
         result["error"] = "No routes satisfied the current constraints." + (" " + "; ".join(unavailable) if unavailable else "")
     state.latest_retro_results = deduplicate_retro_state(result)
     return state.latest_retro_results
+
+
+def run_step_replan(
+    route_index: int,
+    step_index: int | str | None = None,
+    instruction: str = "",
+    *,
+    state: WorkbenchState,
+    intermediate_smiles: str | None = None,
+    ord_validator: ORDRetrosynthesisValidator | None = None,
+    progress_callback: ProgressCallback | None = None,
+) -> dict:
+    """Replan and rescore the selected zero-based route slot; leave it unchanged on rejection."""
+    results = state.latest_retro_results
+    routes = results.get("routes", [])
+    state.agent_trace = []
+
+    def emit(stage, detail):
+        state.agent_trace.append({"stage": stage, "detail": detail})
+        if progress_callback is not None:
+            progress_callback(stage, detail)
+
+    def fail(message):
+        _LOG.warning("%s", message)
+        emit("error", message)
+        return {"error": message, "agent_trace": list(state.agent_trace)}
+
+    if not 0 <= route_index < len(routes):
+        return fail(f"No route at index {route_index}.")
+    if state.selected_gemini_model:
+        set_active_genai_settings(state.selected_gemini_model)
+    params = state.retro_search_params
+    current_route = routes[route_index]
+    common_reagents = _common_lab_reagent_keys()[0] if params.get("use_common_lab_reagents", True) else set()
+    try:
+        revised = replan_route_step(
+            current_route, step_index, instruction, intermediate_smiles=intermediate_smiles,
+            max_steps=results.get("max_transforms", params.get("max_transforms", 6)),
+            locked_fragment=state.canvas_lock_smarts or results.get("locked_substructure_smarts", ""),
+            user_constraints=state.user_constraints,
+            excluded_reaction_names=[*results.get("excluded_reactions", []), *params.get("exclude_reaction_names", [])],
+            registered_lab_stock=state.custom_lab_stock_smiles, registered_lab_inchikeys=state.custom_lab_stock_inchikeys,
+            common_lab_reagents=common_reagents, progress_callback=emit,
+        )
+    except (ValueError, RuntimeError) as exc:
+        return fail(str(exc))
+
+    if ord_validator is None:
+        ord_validator = get_ord_validator()
+    ord_index_size = ord_validator.get_index_size()
+    emit("ord_validation", f"Checking ORD and CbyD evidence for {len(revised['steps'])} route step(s).")
+    emit("classification", "Classifying replacement steps and assessing their stereochemical risks.")
+    replacement_indices = set(revised["replacement_step_indices"])
+    replacements = [step for step in revised["steps"] if step["step_index"] in replacement_indices]
+    lookup = _classify_route_steps(replacements, params.get("use_gemini", True), state=state, ord_validator=ord_validator)
+    steps = []
+    for step in revised["steps"]:
+        if step["step_index"] in replacement_indices:
+            classification = dict(lookup[_route_step_key(step)])
+            classification.pop("gemini_tag", None)
+            enriched = {
+                **classification, **step, "proposed_reaction_name": step["reaction_name"],
+                "reaction_name": classification.get("reaction_name") or step["reaction_name"],
+            }
+            enriched.update(advise_stereochemical_control(
+                enriched["forward_smiles"], classification.get("stereochemical_changes", {}),
+                conditions=step["conditions"], validator=ord_validator,
+            ))
+        else:
+            fresh = rdkit_classify_step(step["forward_smiles"], template_info=step, ord_validator=ord_validator)
+            enriched = {
+                "safety_green_score": fresh["safety_green_score"],
+                **step,
+                **{key: fresh[key] for key in ("ord_validation", "cbyd_precedents", "assumed_step_yield", "scenario_step_yield")},
+            }
+        _attach_step_evidence(enriched)
+        steps.append(enriched)
+    emit("scoring", "Scoring the revised route.")
+    ranking_mode = results.get("ranking_mode", params.get("ranking_mode", "balanced"))
+    updated_route = _score_enriched_route(revised, steps, ord_validator, ranking_mode)
+    updated_routes = [dict(route) for route in routes]
+    updated_routes[route_index] = updated_route
+    _annotate_pareto_routes(updated_routes)
+    emit("complete", f"Updated route {route_index + 1}.")
+    state.latest_retro_results = {
+        **results, "routes": updated_routes, "is_solved": any(r["is_solved"] for r in updated_routes),
+        "ord_index_size": ord_index_size,
+        "agent_trace": list(state.agent_trace),
+    }
+    return updated_route

@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 
 import retroai
-from retroai.core import config, state, schemas, chem_utils, guardrails, resolver
+from retroai.core import config, state, schemas, chem_utils, guardrails, resolver, stoichiometry, exporters
 from retroai.ord import fingerprints, parser, validator
 from retroai.cbyd import parser as cbyd_parser
 from retroai.ai import gemini_client, literature, classifier
