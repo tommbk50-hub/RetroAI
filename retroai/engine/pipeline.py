@@ -5,7 +5,7 @@ from typing import List, Optional
 
 from rdkit import Chem
 
-from retroai.ai.classifier import _classify_route_steps, _route_step_key, classify_step_strategy_role
+from retroai.ai.classifier import _classify_route_steps, _route_step_key, classify_step_strategy_role, rdkit_classify_step
 from retroai.core.chem_utils import _canonical_molecule_smiles, _extract_primary_smiles, rdkit_reaction_complexity
 from retroai.core.config import ACTIVE_GENAI_SETTINGS, get_process_ram_mb, set_active_genai_settings
 from retroai.core.guardrails import check_atom_balance, check_condition_compatibility, parse_molecule_smiles, route_graph_metrics
@@ -564,26 +564,30 @@ def run_step_replan(
         ord_validator = get_ord_validator()
     ord_index_size = ord_validator.get_index_size()
     emit("ord_validation", f"Checking ORD and CbyD evidence for {len(revised['steps'])} route step(s).")
-    emit("classification", "Classifying transformations and assessing stereochemical risks.")
-    lookup = _classify_route_steps(revised["steps"], params.get("use_gemini", True), state=state, ord_validator=ord_validator)
+    emit("classification", "Classifying replacement steps and assessing their stereochemical risks.")
     replacement_indices = set(revised["replacement_step_indices"])
+    replacements = [step for step in revised["steps"] if step["step_index"] in replacement_indices]
+    lookup = _classify_route_steps(replacements, params.get("use_gemini", True), state=state, ord_validator=ord_validator)
     steps = []
     for step in revised["steps"]:
-        classification = dict(lookup[_route_step_key(step)])
-        classification.pop("gemini_tag", None)
-        classified_name = classification.pop("reaction_name", "")
         if step["step_index"] in replacement_indices:
+            classification = dict(lookup[_route_step_key(step)])
+            classification.pop("gemini_tag", None)
             enriched = {
                 **classification, **step, "proposed_reaction_name": step["reaction_name"],
-                "reaction_name": classified_name or step["reaction_name"],
+                "reaction_name": classification.get("reaction_name") or step["reaction_name"],
             }
             enriched.update(advise_stereochemical_control(
                 enriched["forward_smiles"], classification.get("stereochemical_changes", {}),
                 conditions=step["conditions"], validator=ord_validator,
             ))
         else:
-            classification.pop("forward_smiles", None)
-            enriched = {**step, **classification}
+            fresh = rdkit_classify_step(step["forward_smiles"], template_info=step, ord_validator=ord_validator)
+            enriched = {
+                "safety_green_score": fresh["safety_green_score"],
+                **step,
+                **{key: fresh[key] for key in ("ord_validation", "cbyd_precedents", "assumed_step_yield", "scenario_step_yield")},
+            }
         _attach_step_evidence(enriched)
         steps.append(enriched)
     emit("scoring", "Scoring the revised route.")

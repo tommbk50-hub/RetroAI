@@ -342,3 +342,40 @@ def test_run_step_replan_classifies_scores_and_updates_state_atomically(tmp_path
     assert "Propose a different reaction or conditions." in rejected["error"]
     assert state.latest_retro_results is retained
     assert len(requests) == 4
+
+
+def test_run_step_replan_preserves_unaffected_annotations_while_refreshing_evidence(tmp_path, monkeypatch, request):
+    fingerprints._build_rdkit_internal_fg_catalog.cache_clear()
+    monkeypatch.setattr(fingerprints, "_load_smartsrx_data", lambda: [])
+    request.addfinalizer(fingerprints._build_rdkit_internal_fg_catalog.cache_clear)
+    selected = _step("CC=O>>CCO", 1, conditions="Original conditions")
+    unaffected = {
+        **_step("CC(=O)O.CCO>>CCOC(C)=O.O", 2, [1], name="Saved esterification"),
+        "experimental_procedure": "User-reviewed procedure",
+        "typical_conditions": "User-reviewed condition summary",
+        "ranked_conditions": [{"rank": 1, "condition_label": "User-reviewed conditions"}],
+        "reagent_stoichiometry": [{"name": "Saved reactant charge"}],
+        "safety_green_score": 5,
+        "validation_color": "green",
+        "assumed_step_yield": 0.8,
+    }
+    state = WorkbenchState(
+        latest_retro_results={"routes": [{"steps": [selected, unaffected], "is_solved": True}]},
+        custom_lab_stock_smiles={"CC=O", "CC(=O)O"},
+    )
+    state.retro_search_params["use_gemini"] = False
+    _mock_replans(monkeypatch, [{"replacement_steps": [{**selected, "conditions": "Revised conditions"}]}])
+    validator = ORDRetrosynthesisValidator(tmp_path / "preserve.duckdb")
+
+    pipeline.run_step_replan(0, 1, state=state, ord_validator=validator)
+
+    updated, retained = state.latest_retro_results["routes"][0]["steps"]
+    assert updated["conditions"] == "Revised conditions"
+    for key in (
+        "forward_smiles", "precursor_steps", "reaction_name", "conditions", "typical_conditions",
+        "ranked_conditions", "experimental_procedure", "reagent_stoichiometry", "safety_green_score",
+    ):
+        assert retained[key] == unaffected[key]
+    assert retained["ord_evidence"]["match_count"] == 0
+    assert retained["validation_color"] == "red" and retained["assumed_step_yield"] is None
+    assert unaffected["validation_color"] == "green"
