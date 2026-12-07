@@ -134,3 +134,12 @@ class GeminiProposedRoute(BaseModel):
 
 class GeminiRetrosynthesisPlan(BaseModel):
     routes: list[GeminiProposedRoute]
+
+
+class GeminiStepReplanResult(BaseModel):
+    replacement_steps: list[GeminiProposedStep] = Field(
+        min_length=1, description="Only new steps and the replacement for the selected step.",
+    )
+    removed_step_indices: list[int] = Field(
+        default_factory=list, description="Existing upstream steps to remove; do not list the selected step.",
+    )

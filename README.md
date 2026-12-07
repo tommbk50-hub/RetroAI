@@ -40,6 +40,14 @@ Backend imports and offline tests do not require Colab, model data, or API keys.
 
 Headless searches can opt into AiZynthFinder with `use_aizynth_backup=True`; set `use_gemini_planner=False` as well to use it without Gemini. Use the notebook's separate AiZynthFinder and Reaction-Utils install and run `download_public_data data` from the search directory to enable the backup. The existing `use_gemini` argument controls step enrichment, independently of route planning. Free-text `user_constraints` are sent to Gemini on every turn but are not programmatically verified; backup routes explicitly flag that limitation. `progress_callback(stage, detail)` and the returned `agent_trace` expose planning, repair, and enrichment progress.
 
+### Headless step evidence, replanning, and ELN exports
+
+Each validated step reports `ord_evidence` and `cbyd_evidence` independently. A reaction-center or exact-template match is green; broad family/functional-group or chirality-blind evidence alone is amber; no admitted precedent is red. The route counts validated steps separately per provider, even when both support the same step. The combined confidence score remains available. Provider yields are reported single-step measurements; telescoped and recovered-starting-material yields remain in their individual precedent records, not in the single-step yield summary. An unavailable CbyD index returns empty evidence without affecting ORD.
+
+Use `run_step_replan(route_index, step_index, instruction, state=state)` to replace a step in a saved headless route. `route_index` is zero-based and `step_index` is the step's stored ID; `intermediate_smiles=` can identify a step by its unique first product instead. The replanner keeps that product and unrelated transformations intact and only publishes a replacement after validating, classifying, and rescoring it.
+
+`calculate_step_stoichiometry()` returns theoretical charges at 100% yield, not experimental-scale recommendations. It accepts a gram amount or a string such as `"250 mg"`, and calculates approximate volumes only for recognized neat liquids or explicitly scaled solvents. The headless exporters support RXN, RDfile, canonical reaction SMILES, and printable ELN Markdown/HTML. To add charges to either ELN format, pass `stoichiometry_tables={step_index: rows}`.
+
 The notebook installs Reaction-Utils with the engine using `--no-deps` because its published metadata would otherwise downgrade `urllib3` to a vulnerable 1.x release. RetroAI declares the ONNX engine's required libraries itself. The package also permits protobuf 5.29.6 because published `ord-schema` wheels require protobuf below 6; pinning protobuf to 6.31.1 or newer would make the base install unsatisfiable.
 
 ### Optional CbyD precedent index

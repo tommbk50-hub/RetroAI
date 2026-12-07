@@ -487,7 +487,8 @@ class ORDRetrosynthesisValidator:
                 cbyd_schema_version = (
                     cbyd_schema_version[0] if cbyd_schema_version else ""
                 )
-            if has_cbyd and cbyd_schema_version == str(INDEX_SCHEMA_VERSION):
+            self._cbyd_available = has_cbyd and cbyd_schema_version == str(INDEX_SCHEMA_VERSION)
+            if self._cbyd_available:
                 self._cbyd_index_size = con.execute("SELECT count(*) FROM cbyd_reactions").fetchone()[0]
                 cbyd_rows = con.execute(
                     "SELECT reaction_id, drfp_bytes FROM cbyd_reactions "
@@ -976,6 +977,9 @@ class ORDRetrosynthesisValidator:
         }
 
     def validate_step(self, forward_smiles: str, top_k: int = 3, *, template_info=None) -> dict:
+        """Report provider-specific evidence and the backward-compatible combined score."""
+        if top_k < 0:
+            raise ValueError("top_k must be nonnegative.")
         self._ensure_index_current()
         s = (forward_smiles or "").strip()
         info = template_info or {}
@@ -989,8 +993,8 @@ class ORDRetrosynthesisValidator:
         tiers = build_progressive_reaction_smarts(s, template, mapped) if products else []
         delta = compute_rdkit_internal_delta_fg(s)
         functional_group_audit = compute_spectator_functional_groups(s)
-        matched_smarts_label, best_gate_base, exact_hits = "No verified match (Unvalidated)", 0.0, 0
-        analog_records = []
+        matched_smarts_label, exact_hits = "No verified match (Unvalidated)", 0
+        ord_records, cbyd_records = [], []
         if tiers or delta[0] or delta[1]:
             query_drfp = compute_drfp_bytes(s)
             q_bits = int.from_bytes(compute_folded_rxn_fp(s) or b"", "big")
@@ -1049,10 +1053,6 @@ class ORDRetrosynthesisValidator:
                 if not gate:
                     continue
                 label, base = gate
-                if base > best_gate_base or (
-                    base == best_gate_base and matched_smarts_label == "RDKit ΔFG match"
-                ):
-                    matched_smarts_label, best_gate_base = label, base
                 exact_hits += rec["ord_id"] in exact_ord_ids
 
                 c_bits = int.from_bytes(rec["fp_bytes"] or compute_folded_rxn_fp(rxn) or b"", "big")
@@ -1090,17 +1090,16 @@ class ORDRetrosynthesisValidator:
                 rec["provider"] = "ORD"
                 rec["provenance"] = "ORD"
                 rec["precedent_id"] = rec["ord_id"]
-                analog_records.append(rec)
+                ord_records.append(rec)
 
             if self._cbyd_index_size:
                 cbyd_records, cbyd_exact_hits = self._query_cbyd_precedents(
-                    s, prod_conn, tiers, delta, query_drfp, q_bits, top_k=50
+                    s, prod_conn, tiers, delta, query_drfp, q_bits, top_k=None
                 )
                 exact_hits += cbyd_exact_hits
-                analog_records.extend(cbyd_records)
 
-        analog_records.sort(
-            key=lambda x: (
+        def precedent_rank(x):
+            return (
                 -min(
                     1.0,
                     x["similarity"]
@@ -1114,22 +1113,22 @@ class ORDRetrosynthesisValidator:
                 -(x["yield_pct"] if x["yield_pct"] is not None else -1.0),
                 x["ord_id"],
             )
-        )
+
+        ord_records.sort(key=precedent_rank)
+        # Keep the legacy combined ranking and scoring window for existing consumers.
+        analog_records = sorted(ord_records + cbyd_records[:50], key=precedent_rank)
         if analog_records:
             matched_smarts_label = analog_records[0]["matched_smarts_label"]
 
-        scoreable_yields = []
-        for record in analog_records:
-            value = record.get("yield_pct")
-            if value is None or np.isnan(value):
-                continue
-            if record.get("provider") == "CbyD" and (
-                int(record.get("step_count") or 1) > 1 or record.get("is_borsm")
-            ):
-                continue
-            scoreable_yields.append(record)
-        reported_yields = [float(r["yield_pct"]) for r in scoreable_yields]
-        top_k_yields = [float(r["yield_pct"]) for r in scoreable_yields[: max(3, top_k)]]
+        def single_step_yields(records):
+            return [
+                float(r["yield_pct"]) for r in records
+                if r.get("yield_pct") is not None and np.isfinite(r["yield_pct"])
+                and int(r.get("step_count") or 1) == 1 and not r.get("is_borsm")
+            ]
+
+        reported_yields = single_step_yields(analog_records)
+        top_k_yields = reported_yields[:max(3, top_k)]
 
         mean_yield = round(float(np.mean(top_k_yields)), 1) if top_k_yields else None
         median_yield = round(float(np.median(reported_yields)), 1) if reported_yields else None
@@ -1154,7 +1153,11 @@ class ORDRetrosynthesisValidator:
             neg_data_warn = f"Low Empirical Evidence Yield: Top analogs average {mean_yield:.1f}% yield."
 
         grounded_source = analog_records[0] if analog_records else None
-        for rec in analog_records[:max(1, top_k)]:
+        visible_records = {
+            id(rec): rec
+            for rec in analog_records[:max(1, top_k)] + ord_records[:top_k] + cbyd_records[:top_k]
+        }
+        for rec in visible_records.values():
             for key in ("catalysts", "reagents", "solvents"):
                 rec[key] = _humanize_condition_list(rec[key])
         grounded_conditions = ""
@@ -1187,11 +1190,85 @@ class ORDRetrosynthesisValidator:
         else:
             step_ord_confidence = 0.20
 
+        def precedent(r):
+            return {
+                "ord_id": r["ord_id"],
+                "precedent_id": r.get("precedent_id", r["ord_id"]),
+                "provider": r.get("provider", "ORD"),
+                "provenance": r.get("provenance", "ORD"),
+                "rxn_smiles": r.get("rxn_smiles", ""),
+                "similarity": round(r["similarity"], 3),
+                "transformation_similarity": round(r.get("transformation_similarity", r["similarity"]), 3),
+                "spectator_overlap": r.get("spectator_overlap", 0.0),
+                "matched_smarts_label": r["matched_smarts_label"],
+                "yield_pct": None if (r.get("yield_pct") is None or not np.isfinite(r["yield_pct"])) else round(float(r["yield_pct"]), 1),
+                "catalysts": r.get("catalysts", "None"),
+                "reagents": r.get("reagents", "None"),
+                "solvents": r.get("solvents", "Unspecified"),
+                "ligands": r.get("ligands", ""),
+                "modifiers": r.get("modifiers", ""),
+                "temperature": r.get("temperature", ""),
+                "yield_raw": r.get("yield_raw", ""),
+                "step_count": int(r.get("step_count") or 1),
+                "is_borsm": bool(r.get("is_borsm") or False),
+                "dr": r.get("dr", ""),
+                "ee": r.get("ee", ""),
+                "er": r.get("er", ""),
+                "tolerated_functional_groups": r.get("tolerated_functional_groups", []),
+                "hazard_flags": _json_value(r.get("hazard_flags"), []),
+                "safer_alternatives": _json_value(r.get("safer_alternatives"), []),
+                "temp_c": None if (r.get("temp_c") is None or np.isnan(r["temp_c"])) else round(float(r["temp_c"]), 1),
+                "atmosphere": r.get("atmosphere", "UNSPECIFIED"),
+                "reference": r.get("reference") or r.get("citation") or "ORD",
+                "citation": r.get("citation", ""),
+                "mapping_confidence": r.get("mapping_confidence"),
+                "procedure_details": r.get("procedure_details", ""),
+                "doi": r.get("doi") or (
+                    r.get("reference", "")[5:]
+                    if (r.get("reference") or "").startswith("DOI: ")
+                    else ""
+                ),
+                "patent_id": r.get("patent_id") or (
+                    r.get("reference", "")[8:]
+                    if (r.get("reference") or "").startswith("Patent: ")
+                    else ""
+                ),
+                "reagent_stoichiometry": _json_value(r.get("condition_stoichiometry"), []),
+                "duration_h": r.get("duration_h"),
+            }
+
+        def evidence(records, *, available):
+            # Broad family/Delta-FG matches and chirality-blind matches are analog evidence only.
+            strong_match = any(
+                label.startswith("Tier ") and " semantic SMARTS" not in label and not label.endswith(" (achiral)")
+                for r in records if (label := r["matched_smarts_label"])
+            )
+            hits = [precedent(r) for r in records[:top_k]]
+            citations = []
+            for hit in hits:
+                ref = (f"DOI: {hit['doi']}" if hit["doi"] else hit["citation"] or hit["reference"])
+                if ref and ref not in ("ORD", "None", "Unspecified"):
+                    citations.append(ref)
+            return {
+                "available": available,
+                "match_count": len(records),
+                "top_precedents": hits,
+                "reported_yields": single_step_yields(records),
+                "citations": list(dict.fromkeys(citations)),
+                "tier": "validated" if strong_match else "analog" if records else "unvalidated",
+            }
+
+        ord_evidence = evidence(ord_records, available=True)
+        cbyd_evidence = evidence(cbyd_records, available=self._cbyd_available)
+        tiers_found = {ord_evidence["tier"], cbyd_evidence["tier"]}
         return {
+            "ord_evidence": ord_evidence,
+            "cbyd_evidence": cbyd_evidence,
+            "validation_color": "green" if "validated" in tiers_found else "amber" if "analog" in tiers_found else "red",
             "is_validated": bool(analog_records),
             "exact_product_hits": exact_hits,
             "smarts_matched_count": len(analog_records),
-            "cbyd_matched_count": sum(1 for record in analog_records if record.get("provider") == "CbyD"),
+            "cbyd_matched_count": min(len(cbyd_records), 50),
             "matched_smarts_label": matched_smarts_label,
             "rdkit_delta_fg_signature": dict(zip(
                 ("consumed_fgs", "formed_fgs", "reactant_fgs"),
@@ -1211,64 +1288,19 @@ class ORDRetrosynthesisValidator:
             "grounded_conditions_consensus": grounded_conditions,
             "grounded_reference_summary": grounded_ref,
             "step_ord_confidence": step_ord_confidence,
-            "top_precedents": [
-                {
-                    "ord_id": r["ord_id"],
-                    "precedent_id": r.get("precedent_id", r["ord_id"]),
-                    "provider": r.get("provider", "ORD"),
-                    "provenance": r.get("provenance", "ORD"),
-                    "rxn_smiles": r.get("rxn_smiles", ""),
-                    "similarity": round(r["similarity"], 3),
-                    "transformation_similarity": round(r.get("transformation_similarity", r["similarity"]), 3),
-                    "spectator_overlap": r.get("spectator_overlap", 0.0),
-                    "matched_smarts_label": r["matched_smarts_label"],
-                    "yield_pct": None if (r.get("yield_pct") is None or np.isnan(r["yield_pct"])) else round(float(r["yield_pct"]), 1),
-                    "catalysts": r.get("catalysts", "None"),
-                    "reagents": r.get("reagents", "None"),
-                    "solvents": r.get("solvents", "Unspecified"),
-                    "ligands": r.get("ligands", ""),
-                    "modifiers": r.get("modifiers", ""),
-                    "temperature": r.get("temperature", ""),
-                    "yield_raw": r.get("yield_raw", ""),
-                    "step_count": int(r.get("step_count") or 1),
-                    "is_borsm": bool(r.get("is_borsm") or False),
-                    "dr": r.get("dr", ""),
-                    "ee": r.get("ee", ""),
-                    "er": r.get("er", ""),
-                    "tolerated_functional_groups": r.get("tolerated_functional_groups", []),
-                    "hazard_flags": _json_value(r.get("hazard_flags"), []),
-                    "safer_alternatives": _json_value(r.get("safer_alternatives"), []),
-                    "temp_c": None if (r.get("temp_c") is None or np.isnan(r["temp_c"])) else round(float(r["temp_c"]), 1),
-                    "atmosphere": r.get("atmosphere", "UNSPECIFIED"),
-                    "reference": r.get("reference") or r.get("citation") or "ORD",
-                    "citation": r.get("citation", ""),
-                    "mapping_confidence": r.get("mapping_confidence"),
-                    "procedure_details": r.get("procedure_details", ""),
-                    "doi": r.get("doi") or (
-                        r.get("reference", "")[5:]
-                        if (r.get("reference") or "").startswith("DOI: ")
-                        else ""
-                    ),
-                    "patent_id": r.get("patent_id") or (
-                        r.get("reference", "")[8:]
-                        if (r.get("reference") or "").startswith("Patent: ")
-                        else ""
-                    ),
-                    "reagent_stoichiometry": _json_value(
-                        r.get("condition_stoichiometry"), []
-                    ),
-                    "duration_h": r.get("duration_h"),
-                }
-                for r in analog_records[:top_k]
-            ],
+            "top_precedents": [precedent(r) for r in analog_records[:top_k]],
         }
 
     def score_route(self, forward_smiles_steps: List[str], *, step_reports=None) -> dict:
         """
-        Computes the Route-Level ORD Empirical Confidence Score across all steps:
+        Report per-provider validation counts and combined empirical confidence:
           S_ORD_route = prod_{i=1}^N max(0.05, S_step(i))
           plus geometric step mean and bottleneck step identification.
         """
+        if step_reports is not None:
+            step_reports = list(step_reports)
+            if len(step_reports) != len(forward_smiles_steps):
+                raise ValueError("Provide one step validation report per reaction.")
         if not forward_smiles_steps:
             return {
                 "ord_empirical_confidence": 0.0,
@@ -1277,6 +1309,8 @@ class ORDRetrosynthesisValidator:
                 "bottleneck_step_index": 1,
                 "ord_mean_yield_pct": None,
                 "ord_max_hte_fail_pct": 0.0,
+                "ord_validated_steps": 0,
+                "cbyd_validated_steps": 0,
                 "step_validations": [],
             }
         if step_reports is None:
@@ -1297,6 +1331,8 @@ class ORDRetrosynthesisValidator:
             "bottleneck_step_index": bottleneck_idx,
             "ord_mean_yield_pct": round(float(np.mean(yields)), 1) if yields else None,
             "ord_max_hte_fail_pct": round(float(max(fails)) if fails else 0.0, 1),
+            "ord_validated_steps": sum(r.get("ord_evidence", {}).get("tier") == "validated" for r in step_reports),
+            "cbyd_validated_steps": sum(r.get("cbyd_evidence", {}).get("tier") == "validated" for r in step_reports),
             "step_validations": step_reports,
         }
 

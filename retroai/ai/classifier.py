@@ -301,9 +301,7 @@ def _condition_items(value):
 
 def _cbyd_precedents(ov):
     rows = []
-    for hit in ov.get("top_precedents") or []:
-        if hit.get("provider") != "CbyD":
-            continue
+    for hit in ov.get("cbyd_evidence", {}).get("top_precedents", []):
         rows.append({
             "reaction_id": hit.get("precedent_id") or hit.get("ord_id") or "",
             "similarity": float(hit.get("similarity") or 0.0),
@@ -416,6 +414,7 @@ def rdkit_classify_step(
     ranked = _ranked_ord_conditions(ov, s)
     hits = ov.get("top_precedents", []) if ov.get("smarts_matched_count") else []
     primary = hits[0] if hits else {}
+    cbyd_hits = ov.get("cbyd_evidence", {}).get("top_precedents", [])
     mean = ov.get("mean_analog_yield_pct")
     warnings = []
     if "RDKitFG_Amine.Primary" in present and "RDKitFG_Alcohol" in present:
@@ -424,16 +423,15 @@ def rdkit_classify_step(
         warnings.append(ov["negative_data_warning"])
     hazards = list(dict.fromkeys(
         hazard
-        for hit in hits if hit.get("provider") == "CbyD"
+        for hit in cbyd_hits
         for hazard in (hit.get("hazard_flags") or [])
     ))
     alternatives = list(dict.fromkeys(
         alternative
-        for hit in hits if hit.get("provider") == "CbyD"
+        for hit in cbyd_hits
         for alternative in (hit.get("safer_alternatives") or [])
     ))
     data_gaps = []
-    cbyd_hits = [hit for hit in hits if hit.get("provider") == "CbyD"]
     if cbyd_hits:
         data_gaps.append("Check DOI for stoichiometry/time/workup")
         if any(hit.get("step_count", 1) > 1 for hit in cbyd_hits):

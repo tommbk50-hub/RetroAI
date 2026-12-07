@@ -11,7 +11,7 @@
 
 - `retroai/ord/fingerprints.py`: packed RDKit/DRFP reaction fingerprints, multiplicity-aware functional-group deltas, medicinal-chemistry family classification, progressive semantic/MCS SMARTS gates, and compact reaction-core extraction.
 - `retroai/ord/parser.py`: offline ORD protobuf normalization, salt stripping, spectator classification, and precomputed fingerprint/ΔFG features.
-- `retroai/ord/validator.py`: DuckDB schema migration/backfill, refreshable dual ORD/CbyD DRFP indexes, exact/chemical validation, chemoselective CbyD re-ranking, stereoselective lookup, online diagnostics, and Hugging Face protobuf/Parquet ingestion.
+- `retroai/ord/validator.py`: DuckDB schema migration/backfill, dual DRFP indexes, separate ORD/CbyD evidence tiers and route counts, combined scoring, CbyD spectator re-ranking, stereoselective lookup, and online ORD ingestion.
 - `retroai/ord/index_sync.py`: import-safe manifest validation, checksum-verified atomic CbyD index download, and transactional CbyD-only installation into the shared ORD database.
 - `retroai/ai/classifier.py`: offline RDKit family classification, concrete unvalidated condition/stoichiometry baselines, ORD/CbyD enrichment, Gemini citation sanitization, and explicit scenario-yield planning.
 - `retroai/ui/workbench.py`: ORD/CbyD telemetry plus Colab callbacks, route rendering, and empirical/scenario-yield ELN scaling.
@@ -24,14 +24,17 @@
 - `tests/benchmarks/benchmark_cbyd.py`: opt-in native CbyD route-tree recovery, convergence, Lock Selected, and stock-coverage benchmark.
 - `retroai/core/chem_utils.py`: shared primary-molecule extraction, SAScore/SPS complexity metrics, stereochemical change detection, and chemistry analytics used by ORD, engine, and UI callers.
 - `retroai/core/guardrails.py`: concrete reaction parsing, heavy-atom balance, optional RXNMapper advice, condition compatibility SMARTS, and precursor graph metrics.
-- `retroai/core/config.py`, `retroai/core/schemas.py`, and `retroai/core/state.py`: active Gemini model settings, structured route proposals, and session planner preferences/progress.
+- `retroai/core/stoichiometry.py`: theoretical step charges from molecular weights, explicit equivalents, and curated neat-liquid densities.
+- `retroai/core/exporters.py`: headless V2000 RXN, RDfile, canonical reaction SMILES, and Markdown/HTML ELN exports.
+- `retroai/core/config.py`, `retroai/core/schemas.py`, and `retroai/core/state.py`: active Gemini model settings, structured route and step-replan responses, and session planner preferences/progress.
 - `retroai/engine/gemini_models.py`: on-demand discovery of Gemini text models with a dated catalog fallback.
-- `retroai/engine/gemini_planner.py`: structured route proposals, two bounded repair turns, target/lock/graph checks, and stock attribution.
+- `retroai/engine/gemini_planner.py`: structured route and targeted branch proposals, two bounded repair turns, target/lock/graph checks, and stock attribution.
 - `retroai/engine/stock.py`: registered/common/ZINC stock checks without loading AiZynthFinder.
-- `retroai/engine/pipeline.py`: Gemini-first orchestration, opt-in backup and cleanup, canonical deduplication, progress trace, and ORD/classification/scoring.
+- `retroai/engine/pipeline.py`: Gemini-first orchestration, opt-in backup and cleanup, canonical deduplication, progress trace, evidence/classification/scoring, and targeted replanning in WorkbenchState.
 - `tests/test_gemini_planner.py` and `tests/test_guardrails.py`: offline discovery, repair, orchestration, chemistry, and route graph coverage.
 - `tests/test_ord_validator.py`: offline ORD pipeline, migration, matching, persistence, and integration coverage; tests must not fetch live data.
 - `tests/test_index_sync.py`: offline manifest, checksum, atomic download, CbyD/ORD merge, fallback, and import-safety coverage for prebuilt indexes.
+- `tests/test_stoichiometry_and_exports.py`: offline molar and mass scaling, liquid volumes, V2000/RDfile round trips, and ELN rendering.
 - `pyproject.toml`: canonical runtime and test dependencies; `requirements.txt` installs the editable project and repeats the explicit DRFP pin.
 - `Retrosynthesis_Agent.ipynb`: the Colab dependency/model setup and `launch_workbench()` entry points only.
 

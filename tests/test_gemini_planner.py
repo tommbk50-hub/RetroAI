@@ -1,13 +1,16 @@
 import json
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 from rdkit import Chem
 
 from retroai.core import config
-from retroai.core.schemas import GeminiRetrosynthesisPlan
+from retroai.core.schemas import GeminiRetrosynthesisPlan, GeminiStepReplanResult
 from retroai.core.state import WorkbenchState
 from retroai.engine import gemini_models, gemini_planner, pipeline, stock
+from retroai.ord import fingerprints
+from retroai.ord.validator import ORDRetrosynthesisValidator
 
 
 def _step(reaction, index=1, precursors=(), *, name="Transformation", conditions="Unvalidated"):
@@ -234,3 +237,108 @@ def test_pipeline_without_gemini_requires_an_explicit_backup_opt_in(monkeypatch)
     state = WorkbenchState(use_aizynth_backup=True)
     result = pipeline.run_retrosynthesis_pipeline("CC=O", state=state, ord_validator=_offline_evidence(monkeypatch, []))
     assert loaded == [True] and result["routes"][0]["source"] == "aizynth"
+
+
+def _mock_replans(monkeypatch, responses):
+    requests = []
+    queue = iter(responses)
+
+    def generate(**kwargs):
+        assert kwargs["response_schema"] is GeminiStepReplanResult
+        requests.append(json.loads(kwargs["contents"]))
+        return SimpleNamespace(parsed=next(queue)), "gemini-4-test", "medium"
+
+    monkeypatch.setattr(gemini_planner, "call_gemini_with_config", generate)
+    monkeypatch.setattr(gemini_planner, "atom_mapping_warnings", lambda reaction: [])
+    return requests
+
+
+def test_step_replan_repairs_and_replaces_only_the_selected_branch(monkeypatch):
+    left = _step("CC(=O)Cl.O>>CC(=O)O.Cl", 1, name="Hydrolysis")
+    selected = _step("CC=O>>CCO", 2, name="Reduction")
+    terminal = _step("CC(=O)O.CCO>>CCOC(C)=O.O", 3, [1, 2], name="Esterification")
+    route = {"steps": [left, selected, terminal], "lls": 2}
+    original = deepcopy(route)
+    requests = _mock_replans(monkeypatch, [
+        {"replacement_steps": [selected, left]},
+        {"replacement_steps": [_step("CO>>CCO", 2)]},
+        {"replacement_steps": [
+            _step("C=C.O>>OCC", 2, [4], name="Hydration"),
+            _step("CCBr>>C=C.Br", 4, name="Elimination"),
+        ]},
+    ])
+
+    revised = gemini_planner.replan_route_step(
+        route, intermediate_smiles="OCC", instruction="Use a different approach.",
+        registered_lab_stock=["CCBr", "CC(=O)Cl"], common_lab_reagents=["O"], max_steps=4,
+        excluded_reaction_names=["Pd catalysis"], locked_fragment="[OX2H]",
+    )
+
+    assert route == original
+    assert len(requests) == 3
+    assert all(r["instruction"] == "Use a different approach." and r["required_primary_product"] == "CCO"
+               and r["excluded_reaction_names"] == ["pd catalysis"] for r in requests)
+    assert requests[1]["errors"][0]["code"] == "replan_scope"
+    assert requests[2]["errors"][0]["code"] == "phantom_carbon"
+    revised_steps = {s["step_index"]: s for s in revised["steps"]}
+    assert revised_steps[1] == left and revised_steps[3] == terminal
+    assert revised_steps[2]["forward_smiles"] == "C=C.O>>CCO"
+    assert revised["replacement_step_indices"] == [2, 4]
+    assert revised["lls"] == 3 and revised["is_convergent"] and revised["is_solved"]
+
+
+def test_step_replan_cannot_remove_a_shared_precursor_or_change_the_anchor(monkeypatch):
+    route = {"steps": [
+        _step("CC=O>>CCO", 1),
+        _step("CCO>>CCBr.Br", 2, [1]),
+        _step("CCO>>C=C.O", 3, [1]),
+        _step("CCBr.C=C>>CCCCBr", 4, [2, 3]),
+    ]}
+    altered = {"replacement_steps": [_step("CCO>>C1CO1", 2, [1])]}
+    requests = _mock_replans(monkeypatch, [
+        {"replacement_steps": [_step("C=C.Br>>CCBr", 2)], "removed_step_indices": [1]},
+        altered,
+        altered,
+    ])
+    with pytest.raises(ValueError, match="No valid replacement"):
+        gemini_planner.replan_route_step(route, 2, zinc_lookup=lambda keys: set())
+    assert requests[1]["errors"][0]["code"] == "invalid_precursor_graph"
+    assert requests[2]["errors"][0]["code"] == "changed_intermediate"
+    assert len(requests) == 3
+
+
+def test_run_step_replan_classifies_scores_and_updates_state_atomically(tmp_path, monkeypatch, request):
+    # Disable the optional remote SMARTSRX supplement for this integration test.
+    fingerprints._build_rdkit_internal_fg_catalog.cache_clear()
+    monkeypatch.setattr(fingerprints, "_load_smartsrx_data", lambda: [])
+    request.addfinalizer(fingerprints._build_rdkit_internal_fg_catalog.cache_clear)
+    reaction = "CCC(C)=O>>CC[C@H](C)O"
+    original = {"steps": [_step(reaction, 5, name="Reduction", conditions="Original conditions")], "is_solved": False}
+    replacement = {"replacement_steps": [_step(reaction, 5, name="Reduction", conditions="Unspecified reduction conditions")]}
+    unchanged = {"replacement_steps": [_step(reaction, 5, name="Reduction", conditions="UNSPECIFIED  reduction conditions")]}
+    requests = _mock_replans(monkeypatch, [replacement, unchanged, unchanged, unchanged])
+    validator = ORDRetrosynthesisValidator(tmp_path / "replan.duckdb")
+    state = WorkbenchState(
+        latest_retro_results={"routes": [original], "excluded_reactions": ["cryogenic"]},
+        custom_lab_stock_smiles={"CCC(C)=O"}, user_constraints="Prefer stock.",
+    )
+    state.retro_search_params["use_gemini"] = False
+    revised = pipeline.run_step_replan(0, 5, "Change only the conditions.", state=state, ord_validator=validator)
+
+    assert state.latest_retro_results["routes"][0] is revised
+    assert original["steps"][0]["conditions"] == "Original conditions"
+    assert state.latest_retro_results["is_solved"] is True
+    assert revised["ord_validated_steps"] == revised["cbyd_validated_steps"] == 0
+    assert revised["ord_bottleneck_step"] == 5 and revised["lls"] == 1
+    step, = revised["steps"]
+    assert step["validation_color"] == "red" and not step["cbyd_evidence"]["available"]
+    assert step["ord_evidence"]["reported_yields"] == [] and step["assumed_step_yield"] is None
+    assert "Stereochemical Control Risk" in step["stereochemical_control_risk"]
+    assert step["proposed_reaction_name"] == "Reduction"
+    assert requests[0]["user_constraints"] == "Prefer stock."
+
+    retained = state.latest_retro_results
+    rejected = pipeline.run_step_replan(0, 5, state=state, ord_validator=validator)
+    assert "Propose a different reaction or conditions." in rejected["error"]
+    assert state.latest_retro_results is retained
+    assert len(requests) == 4

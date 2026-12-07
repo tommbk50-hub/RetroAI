@@ -87,6 +87,14 @@ def test_route_tree_schema_and_cbyd_json_ingestion(tmp_path):
     assert imported["indexed"] == 1
     validator = ORDRetrosynthesisValidator(db_path)
     assert validator.get_cbyd_index_size() == 1
+    report = validator.validate_step(
+        "CCO>>CC=O", template_info={"retro_template": "[C:1]=[O:2]>>[C:1][O:2]"},
+    )
+    assert report["validation_color"] == "green"
+    assert report["ord_evidence"]["tier"] == "unvalidated"
+    assert report["cbyd_evidence"]["tier"] == "validated"
+    score = validator.score_route(["CCO>>CC=O"], step_reports=[report])
+    assert score["ord_validated_steps"] == 0 and score["cbyd_validated_steps"] == 1
     with duckdb.connect(str(db_path), read_only=True) as con:
         columns = {row[0] for row in con.execute("DESCRIBE cbyd_reactions").fetchall()}
     assert {"dr", "ee", "er", "survived_fgs", "release_version"} <= columns
@@ -141,17 +149,20 @@ def test_stereoselective_yield_fields_and_chemoselective_reranking(tmp_path):
     validator._refresh_index()
 
     report = validator.validate_step(tbs_reaction, template_info={}, top_k=3)
-    hits = report["top_precedents"]
+    hits = report["cbyd_evidence"]["top_precedents"]
     assert hits
     assert hits[0]["precedent_id"] == "mild-tbs"
     assert "Dess-Martin" in hits[0]["reagents"]
     assert report["mean_analog_yield_pct"] is None
+    assert report["cbyd_evidence"]["reported_yields"] == []
+    assert report["ord_evidence"]["match_count"] == 0
+    assert hits[0]["yield_pct"] == 82.0
     assert hits[0]["step_count"] == 2
     assert hits[0]["dr"] == "19:1 dr"
     assert hits[0]["ee"] == "96% ee"
 
 
-def test_validator_merges_strong_ord_and_cbyd_analog_sets(tmp_path, monkeypatch):
+def test_validator_separately_reports_ord_and_cbyd_precedents(tmp_path):
     reaction = "CCO>>CC=O"
     db_path = tmp_path / "dual.duckdb"
     validator = ORDRetrosynthesisValidator(db_path)
@@ -167,7 +178,7 @@ def test_validator_merges_strong_ord_and_cbyd_analog_sets(tmp_path, monkeypatch)
         "temp_c": 20.0,
         "atmosphere": "NITROGEN",
         "undesired_byproducts": "None",
-        "reference": "ORD",
+        "reference": "DOI: 10.1000/ord-strong",
         "fp_bytes": ord_validator.compute_folded_rxn_fp(reaction),
     }
     with duckdb.connect(str(db_path)) as con:
@@ -180,16 +191,30 @@ def test_validator_merges_strong_ord_and_cbyd_analog_sets(tmp_path, monkeypatch)
     routes = tmp_path / "routes"
     routes.mkdir()
     (routes / "cbyd.json").write_text(
-        json.dumps(_route("cbyd-dual", "CCCO>>CCC=O", reagents=["TEMPO"])),
+        json.dumps(_route("cbyd-dual", reaction, reagents=["TEMPO"])),
         encoding="utf-8",
     )
     ingest_cbyd_routes(routes, db_path, release_version="v2026.11")
 
-    report = validator.validate_step(reaction)
+    template = {"retro_template": "[C:1]=[O:2]>>[C:1][O:2]"}
+    report = validator.validate_step(reaction, top_k=1, template_info=template)
 
     assert report["smarts_matched_count"] == 2
-    assert {hit["provider"] for hit in report["top_precedents"]} == {"ORD", "CbyD"}
     assert report["top_precedents"][0]["provider"] == "ORD"
+    assert report["validation_color"] == "green"
+    for key, provider, precedent_id, yield_pct in (
+        ("ord_evidence", "ORD", "ord-strong", 90.0),
+        ("cbyd_evidence", "CbyD", "cbyd-dual", 75.0),
+    ):
+        lane = report[key]
+        assert lane["tier"] == "validated" and lane["match_count"] == 1
+        assert lane["reported_yields"] == [yield_pct]
+        assert lane["citations"] == [f"DOI: 10.1000/{precedent_id}"]
+        hit, = lane["top_precedents"]
+        assert (hit["provider"], hit["precedent_id"]) == (provider, precedent_id)
+    score = validator.score_route([reaction], step_reports=[report])
+    assert score["ord_validated_steps"] == score["cbyd_validated_steps"] == 1
+    assert score["ord_mean_yield_pct"] == 82.5
 
 
 def test_complexity_key_steps_and_loop_penalties(monkeypatch):
