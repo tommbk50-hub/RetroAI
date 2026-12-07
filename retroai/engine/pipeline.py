@@ -437,7 +437,7 @@ def run_retrosynthesis_pipeline(
     if all_steps:
         if ord_validator is None:
             ord_validator = get_ord_validator()
-        emit("ord_validation", f"Checking ORD and CbyD evidence for {len(all_steps)} route step(s).")
+        emit("ord_validation", f"Checking ORD evidence for {len(all_steps)} route step(s).")
         if state.retro_search_params.get("validate_ord", True):
             ord_prefetch_stats = ord_validator.batch_prefetch_online_ord(
                 list(dict.fromkeys(step["forward_smiles"] for step in all_steps)),
@@ -446,6 +446,7 @@ def run_retrosynthesis_pipeline(
                 wall_timeout_sec=15.0,
                 route_steps=all_steps,
             )
+        emit("cbyd_validation", "Matching indexed Chemistry by Design and ORD precedents during step enrichment.")
         emit("classification", "Classifying transformations and assessing stereochemical risks.")
         step_lookup = _classify_route_steps(all_steps, use_gemini, state=state, ord_validator=ord_validator)
 
@@ -563,7 +564,8 @@ def run_step_replan(
     if ord_validator is None:
         ord_validator = get_ord_validator()
     ord_index_size = ord_validator.get_index_size()
-    emit("ord_validation", f"Checking ORD and CbyD evidence for {len(revised['steps'])} route step(s).")
+    emit("ord_validation", f"Checking indexed evidence for {len(revised['steps'])} route step(s).")
+    emit("cbyd_validation", "Matching indexed Chemistry by Design and ORD precedents during step enrichment.")
     emit("classification", "Classifying replacement steps and assessing their stereochemical risks.")
     replacement_indices = set(revised["replacement_step_indices"])
     replacements = [step for step in revised["steps"] if step["step_index"] in replacement_indices]

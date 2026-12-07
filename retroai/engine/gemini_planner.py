@@ -252,6 +252,7 @@ def plan_gemini_routes(
             emit("gemini_unavailable", reason)
             break
 
+        emit("gemini_validation", "Checking the proposed SMILES, atom balance, and precursor graph.")
         previous = getattr(response, "text", None) or ""
         errors = []
         try:
@@ -395,6 +396,7 @@ def replan_route_step(
         except (OSError, RuntimeError, ValueError) as exc:
             reason = "API key not configured" if str(exc) == "KDD_GEMINI_API_KEY is not configured." else type(exc).__name__
             raise RuntimeError(f"Gemini step replanning unavailable: {reason}.") from exc
+        emit("gemini_validation", "Checking the replacement SMILES and precursor graph.")
         previous = getattr(response, "text", None) or ""
         try:
             parsed = getattr(response, "parsed", None)
