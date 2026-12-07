@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 from typing import Optional
 
 # Restrict thread pools before ONNX Runtime imports NumPy or initializes sessions.
@@ -64,6 +65,7 @@ GEMINI_MODEL_CATALOG = {
     },
     "gemini-4-hydrogen": {
         "label": "Gemini 4 Hydrogen (Fast Frontier Agentic · Nov 2026)",
+        "release_date": "2026-11",
         "family": "gemini-4",
         "default_thinking": "high",
         "supported_thinking": ["low", "medium", "high", "xhigh"],
@@ -106,6 +108,7 @@ GEMINI_MODEL_CATALOG = {
     },
     "gemini-3.1-pro-preview": {
         "label": "Gemini 3.1 Pro (1M Context & Grounded Literature Search)",
+        "release_date": "2026-02-19",
         "family": "gemini-3",
         "default_thinking": "medium",
         "supported_thinking": ["low", "medium", "high"],
@@ -113,6 +116,7 @@ GEMINI_MODEL_CATALOG = {
     },
     "gemini-2.5-pro": {
         "label": "Gemini 2.5 Pro (Legacy Pro · Token Budget Thinking)",
+        "release_date": "2025-06-17",
         "family": "gemini-2.5",
         "default_thinking": "medium",
         "supported_thinking": ["low", "medium", "high"],
@@ -120,6 +124,7 @@ GEMINI_MODEL_CATALOG = {
     },
     "gemini-2.5-flash": {
         "label": "Gemini 2.5 Flash (Legacy Flash · Token Budget Thinking)",
+        "release_date": "2025-06-17",
         "family": "gemini-2.5",
         "default_thinking": "medium",
         "supported_thinking": ["minimal", "low", "medium", "high"],
@@ -133,11 +138,36 @@ ACTIVE_GENAI_SETTINGS = {
 }
 
 
+def is_gemini_text_model(model_id: str) -> bool:
+    """Exclude specialized endpoints that cannot return a text route schema."""
+    return bool(re.fullmatch(r"gemini-[a-z0-9][a-z0-9.-]*", model_id)) and not (
+        {"audio", "computer", "deep", "embedding", "image", "live", "robotics", "tts"}
+        & set(model_id.split("-"))
+    )
+
+
+def gemini_model_spec(model_id: str) -> dict:
+    """Use the catalog when known and infer thinking support for newer IDs."""
+    if model_id in GEMINI_MODEL_CATALOG:
+        return GEMINI_MODEL_CATALOG[model_id]
+    family = model_id.split("-", 2)[1].split(".", 1)[0]
+    if model_id.startswith("gemini-2.5"):
+        family = "2.5"
+    return {
+        "label": model_id,
+        "summary": "Gemini text generation model discovered from the API.",
+        "family": f"gemini-{family}",
+        "default_thinking": "medium",
+        "supported_thinking": ["minimal", "low", "medium", "high"],
+    }
+
+
 def set_active_genai_settings(model_name: Optional[str] = None, thinking_level: Optional[str] = None) -> dict:
     """Validates and updates the global model and thinking level used across all workbench tabs."""
-    if model_name and model_name in GEMINI_MODEL_CATALOG:
-        ACTIVE_GENAI_SETTINGS["model"] = model_name
-    spec = GEMINI_MODEL_CATALOG.get(ACTIVE_GENAI_SETTINGS["model"], GEMINI_MODEL_CATALOG["gemini-3.8-flash"])
+    model_id = (model_name or "").strip().removeprefix("models/")
+    if is_gemini_text_model(model_id):
+        ACTIVE_GENAI_SETTINGS["model"] = model_id
+    spec = gemini_model_spec(ACTIVE_GENAI_SETTINGS["model"])
     supported = spec["supported_thinking"]
     lvl = (thinking_level or ACTIVE_GENAI_SETTINGS.get("thinking_level") or spec["default_thinking"]).lower()
     if lvl not in supported:

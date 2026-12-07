@@ -116,3 +116,21 @@ class StrategySummary(BaseModel):
     iupac_or_label: str
     disconnection_analysis: str
     strategy: str
+
+
+class GeminiProposedStep(BaseModel):
+    forward_smiles: str = Field(description="Reactants>>products, with the intended product first.")
+    step_index: int = Field(ge=1)
+    precursor_steps: list[int] = Field(description="Indices of earlier steps producing this step's reactants.")
+    reaction_name: str
+    conditions: str
+    rationale: str
+
+
+class GeminiProposedRoute(BaseModel):
+    steps: list[GeminiProposedStep]
+    starting_materials: list[str] = Field(description="Unique SMILES of the reactants not made by precursor steps.")
+
+
+class GeminiRetrosynthesisPlan(BaseModel):
+    routes: list[GeminiProposedRoute]

@@ -4,7 +4,7 @@
 - `retroai/cbyd/`: optional CbyD route parsing, condition/yield normalization, hazard tagging, and release-aware DuckDB ingestion.
 - `retroai/ord/`: reaction fingerprints, SMARTS/ΔFG gates, ORD parsing, and DuckDB precedent indexing.
 - `retroai/ai/`: Gemini structured output, step classification, and Crossref/Europe PMC citation verification.
-- `retroai/engine/`: lazy AiZynthFinder setup, route search/scoring, and memory cleanup.
+- `retroai/engine/`: Gemini route planning/model discovery, optional lazy AiZynthFinder search, stock checks, and route scoring.
 - `retroai/ui/`: Colab callbacks, Ketcher, and the HTML workbench. The notebook only installs dependencies, fetches models, and calls `launch_workbench()`.
 
 ## Repository Structure & Landmarks
@@ -15,7 +15,7 @@
 - `retroai/ord/index_sync.py`: import-safe manifest validation, checksum-verified atomic CbyD index download, and transactional CbyD-only installation into the shared ORD database.
 - `retroai/ai/classifier.py`: offline RDKit family classification, concrete unvalidated condition/stoichiometry baselines, ORD/CbyD enrichment, Gemini citation sanitization, and explicit scenario-yield planning.
 - `retroai/ui/workbench.py`: ORD/CbyD telemetry plus Colab callbacks, route rendering, and empirical/scenario-yield ELN scaling.
-- `retroai/cbyd/advisor.py`: CbyD-backed stereochemical-control risk analysis and curated chiral-pool/auxiliary suggestions.
+- `retroai/ord/stereo_advisor.py`: stereochemical-control risk analysis, indexed CbyD precedents, and curated chiral-pool/auxiliary suggestions; `retroai/cbyd/advisor.py` preserves the previous import path.
 - `retroai/cbyd/parser.py`: CbyD step normalization, structured yield/condition parsing, spectator functional groups, and deterministic academic hazard flags.
 - `retroai/cbyd/ingest.py`: offline route JSON filtering/deduplication, `cbyd_reactions` persistence, and schema/versioned CbyD release metadata.
 - `.github/workflows/build-indexes.yml`: weekly/manual schema-aware CbyD release indexing and rolling `indexes-latest` asset publication.
@@ -23,7 +23,13 @@
 - `tests/test_cbyd_integration.py`: CbyD integration, SAScore/SPS key-step, loop, stock, and stereochemical-risk regression tests.
 - `tests/benchmarks/benchmark_cbyd.py`: opt-in native CbyD route-tree recovery, convergence, Lock Selected, and stock-coverage benchmark.
 - `retroai/core/chem_utils.py`: shared primary-molecule extraction, SAScore/SPS complexity metrics, stereochemical change detection, and chemistry analytics used by ORD, engine, and UI callers.
-- `retroai/engine/pipeline.py`: route search/scoring, LLS complexity payloads, strategic key-step tagging, and unproductive-loop penalties.
+- `retroai/core/guardrails.py`: concrete reaction parsing, heavy-atom balance, optional RXNMapper advice, condition compatibility SMARTS, and precursor graph metrics.
+- `retroai/core/config.py`, `retroai/core/schemas.py`, and `retroai/core/state.py`: active Gemini model settings, structured route proposals, and session planner preferences/progress.
+- `retroai/engine/gemini_models.py`: on-demand discovery of Gemini text models with a dated catalog fallback.
+- `retroai/engine/gemini_planner.py`: structured route proposals, two bounded repair turns, target/lock/graph checks, and stock attribution.
+- `retroai/engine/stock.py`: registered/common/ZINC stock checks without loading AiZynthFinder.
+- `retroai/engine/pipeline.py`: Gemini-first orchestration, opt-in backup and cleanup, canonical deduplication, progress trace, and ORD/classification/scoring.
+- `tests/test_gemini_planner.py` and `tests/test_guardrails.py`: offline discovery, repair, orchestration, chemistry, and route graph coverage.
 - `tests/test_ord_validator.py`: offline ORD pipeline, migration, matching, persistence, and integration coverage; tests must not fetch live data.
 - `tests/test_index_sync.py`: offline manifest, checksum, atomic download, CbyD/ORD merge, fallback, and import-safety coverage for prebuilt indexes.
 - `pyproject.toml`: canonical runtime and test dependencies; `requirements.txt` installs the editable project and repeats the explicit DRFP pin.

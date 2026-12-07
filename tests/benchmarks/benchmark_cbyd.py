@@ -142,6 +142,8 @@ def test_cbyd_multi_route_recovery_stock_and_convergence(cbyd_records, tmp_path,
     result = run_retrosynthesis_pipeline(
         target,
         use_gemini=False,
+        use_gemini_planner=False,
+        use_aizynth_backup=True,
         max_routes=10,
         time_limit=45,
         iteration_limit=200,
@@ -182,6 +184,8 @@ def test_cbyd_locked_intermediate_search(cbyd_records, tmp_path):
     result = run_retrosynthesis_pipeline(
         target,
         use_gemini=False,
+        use_gemini_planner=False,
+        use_aizynth_backup=True,
         time_limit=45,
         iteration_limit=200,
         lock_substructure_smarts=Chem.MolToSmarts(mol),

@@ -26,14 +26,16 @@ import sys
 from pathlib import Path
 
 import retroai
-from retroai.core import config, state, schemas, chem_utils, resolver
+from retroai.core import config, state, schemas, chem_utils, guardrails, resolver
 from retroai.ord import fingerprints, parser, validator
 from retroai.cbyd import parser as cbyd_parser
 from retroai.ai import gemini_client, literature, classifier
-from retroai.engine import aizynth, pipeline
+from retroai.engine import aizynth, gemini_models, gemini_planner, pipeline, stock
 
 assert 'google.colab' not in sys.modules
 assert 'aizynthfinder' not in sys.modules
+assert 'rxnmapper' not in sys.modules
+assert gemini_client._GEMINI_CLIENT is None
 assert 'drfp' not in sys.modules
 assert validator.get_ord_validator.cache_info().currsize == 0
 assert not Path('data').exists()
@@ -88,7 +90,6 @@ def test_workbench_registers_the_callbacks_used_by_the_frontend(monkeypatch):
     colab = ModuleType("google.colab")
     colab.output = SimpleNamespace(register_callback=callbacks.__setitem__)
     monkeypatch.setitem(sys.modules, "google.colab", colab)
-    finder = SimpleNamespace()
     shard_sync_calls = []
 
     def sync_shards(**kwargs):
@@ -96,7 +97,6 @@ def test_workbench_registers_the_callbacks_used_by_the_frontend(monkeypatch):
         return {"added": 0}
 
     index = SimpleNamespace(get_index_size=lambda: 0, sync_huggingface_parquet_shards=sync_shards)
-    monkeypatch.setattr(workbench, "get_finder", lambda: finder)
     monkeypatch.setattr(workbench, "get_ord_validator", lambda: index)
     monkeypatch.setattr(workbench, "_ensure_ketcher_bundle", lambda: ("PGh0bWw+PC9odG1sPg==", 0))
     monkeypatch.setattr(workbench, "clear_output", lambda **kwargs: None)
@@ -108,6 +108,7 @@ def test_workbench_registers_the_callbacks_used_by_the_frontend(monkeypatch):
     invoked = set(re.findall(r'invokeFunction\("(chemforge\.\w+)"', rendered[0]))
     assert invoked == callbacks.keys()
     assert len(callbacks) == 14
+    assert callbacks["chemforge.run_synthesis"].__self__.finder is None
     canvas = callbacks["chemforge.sync_canvas"]("CCO", "[0]").data
     assert canvas["smiles"] == "CCO"
     assert canvas["locked_atoms"] == [0]

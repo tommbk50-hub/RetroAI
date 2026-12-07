@@ -43,7 +43,7 @@ from retroai.core.config import (
 from retroai.core.resolver import _resolve_chemical_identifier
 from retroai.core.schemas import StrategySummary, _clamp_safety_score, _clamp_step_yield
 from retroai.core.state import WorkbenchState
-from retroai.engine.aizynth import cleanup_aizynth_memory, get_finder, register_custom_lab_stock
+from retroai.engine.aizynth import cleanup_aizynth_memory, register_custom_lab_stock
 from retroai.engine.pipeline import (
     annotate_route_strategy,
     compute_composite_route_score,
@@ -1939,7 +1939,7 @@ class _Workbench:
         )
         routes = res.get("routes", [])
         if not routes:
-            return IPython.display.JSON({"error": "No routes satisfied the current constraints. Try increasing Max Steps / Iteration Limit or relaxing exclusions."})
+            return IPython.display.JSON({"error": res.get("error") or "No routes satisfied the current constraints."})
         header_html = _render_routes_html_from_results(res, self.ord_validator)
         deduplicate_retro_state(self.state.latest_retro_results)
         ram_mb = cleanup_aizynth_memory(self.finder, trim_ipython_history=True, state=self.state)
@@ -1955,7 +1955,7 @@ class _Workbench:
 
 
     def _cb_reclassify_routes(self, model_name: str = "", thinking_level: str = "", rank_mode_ui: str = ""):
-        """Refresh ORD evidence and Gemini output without rerunning AiZynthFinder."""
+        """Refresh ORD evidence and Gemini output without replanning routes."""
         if model_name or thinking_level:
             set_active_genai_settings(model_name, thinking_level)
         res = self.state.latest_retro_results
@@ -2224,7 +2224,7 @@ class _Workbench:
             target_scale_grams: float = 1.0,
             search_algorithm: str = "retrostar",
         ) -> str:
-            """Re-runs the AiZynthFinder retrosynthesis search + parallel ORD validation with updated constraints."""
+            """Replan retrosynthesis routes and validate ORD evidence with updated constraints."""
             nonlocal updated_synthesis_html
             target_smi = (
                 self.state.latest_retro_results.get("target_smiles")
@@ -2341,7 +2341,7 @@ def launch_workbench() -> None:
     except ImportError as exc:
         raise RuntimeError("The interactive workbench requires Google Colab.") from exc
 
-    workbench = _Workbench(WorkbenchState(), get_finder(), get_ord_validator())
+    workbench = _Workbench(WorkbenchState(), None, get_ord_validator())
     output.register_callback("chemforge.set_model", workbench._cb_set_genai_model)
     output.register_callback("chemforge.sync_ord_shards", workbench._cb_sync_ord_shards)
     output.register_callback("chemforge.load_id", workbench._cb_load_identifier)
