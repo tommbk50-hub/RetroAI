@@ -33,6 +33,11 @@ class WorkbenchState:
     chemist_chat_history: list[dict] = field(default_factory=list)
     canvas_target_smiles: str = ""
     canvas_lock_smarts: str = ""
+    use_aizynth_backup: bool = False
+    selected_gemini_model: str = ""
+    available_gemini_models: list[dict] = field(default_factory=list)
+    user_constraints: str = ""
+    agent_trace: list[dict[str, str]] = field(default_factory=list)
 
     def active_route_steps(self) -> list[dict]:
         """Return steps and their template metadata for ORD shard filtering."""

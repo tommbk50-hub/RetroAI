@@ -1,6 +1,6 @@
 # RetroAI
 
-RetroAI combines AiZynthFinder route search, RDKit analytics, Open Reaction Database precedents, and optional Gemini enrichment.
+RetroAI combines Gemini-first route planning, RDKit chemistry checks, Open Reaction Database precedents, and an optional AiZynthFinder backup.
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tommbk50-hub/RetroAI/blob/main/Retrosynthesis_Agent.ipynb)
 
@@ -16,7 +16,7 @@ Retrosynthesis is planning backward: start with the molecule you want to make an
 2. **Run the search.** In **Synthesis**, click **Plan Synthesis Route**. The defaults are enough for a first run. In the search settings, you can limit the number of steps or how long the search runs. Use **Lock Selected** to keep only routes that contain your selected fragment in an intermediate or starting material, or **Register Lab Stock** to count materials you already have.
 3. **Read the route cards.** **Solved** means all starting materials are listed in stock; **Partial** means some are missing. Open **Why might this fail?** to see flagged risks, and inspect individual steps for similar recorded reactions where available.
 ### How routes are found and scored
-AiZynthFinder uses patterns learned from patent reactions to suggest ways to break the target into simpler pieces. It explores different branches in this way, looking for paths that lead back to starting materials listed in the ZINC stock catalog. RetroAI also checks the proposed routes against any lab stock you registered.
+Gemini proposes linear or convergent routes. RDKit checks the step SMILES, heavy-atom balance, fragment lock, and connections between steps; Gemini gets up to two chances to repair rejected proposals. RetroAI flags potential condition conflicts and checks starting materials against registered lab stock, the common-reagent allowlist, and the local ZINC stock when available. These checks do not establish reaction feasibility or replace lab validation.
 RetroAI looks for similar experiments in the **Open Reaction Database (ORD)**. It uses evidence such as reported yields and failures, when available, to score the support for each step and flag the least-supported step as the **bottleneck**. The ORD confidence score summarizes that evidence; it is not a probability that the route will work.
 ORD and optional **Chemistry by Design (CbyD)** records are standardized and desalted before indexing. Validation uses a local DuckDB funnel: exact product-connectivity hits and DRFP candidates are shortlisted first, then chemically checked with reaction-center SMARTS and functional-group changes before empirical ranking. CbyD candidates are additionally re-ranked by spectator functional groups that survived the precedent reaction. Missing precedents are explicitly marked **Unvalidated** rather than receiving synthetic yield evidence; ELN scaling then requires an explicit scenario yield until empirical data is available.
 The overall ranking also considers the search score, the number of steps, starting material availability, and estimated safety. Use **Rank By** to emphasize practical considerations such as stock and safety (**CRO-Practical**), shorter routes (**Discovery (Fast)**), stronger experimental evidence (**Evidence-Backed (ORD)**), or estimated safety and environmental impact (**Green / Safe**). **Re-classify & Re-score (ORD + AI)** refreshes the evidence and scores for existing routes without starting a new search. A high score is not a substitute for lab validation or safety review.
@@ -25,7 +25,7 @@ Steps that create or invert tetrahedral or alkene stereochemistry are checked fo
 ### Explore the other tabs
 - **Reaction** checks a reaction you draw or enter against similar recorded experiments.
 - **Analytical** predicts signals you might see in a mass spectrometry report. With Gemini enabled, it can also help interpret a pasted report.
-- **Chemist AI Agent** and **Structure Q&A** use Gemini to discuss your routes, molecules, and supporting evidence. Route search itself does not require Gemini.
+- **Chemist AI Agent** and **Structure Q&A** use Gemini to discuss your routes, molecules, and supporting evidence. Default route planning also requires a Gemini API key.
 
 ## Local development
 
@@ -36,7 +36,9 @@ python -m pip install -e '.[test]'
 python -m pytest
 ```
 
-Non-UI modules and tests do not require Colab, model data, or API keys. For route searches, use the notebook's separate AiZynthFinder and Reaction-Utils install and run `download_public_data data` from the directory in which you will run the search.
+Backend imports and offline tests do not require Colab, model data, or API keys. The backend discovers Gemini text models on demand with `fetch_available_gemini_models()` and accepts a discovered ID via `set_active_genai_settings()` or `WorkbenchState.selected_gemini_model`.
+
+Headless searches can opt into AiZynthFinder with `use_aizynth_backup=True`; set `use_gemini_planner=False` as well to use it without Gemini. Use the notebook's separate AiZynthFinder and Reaction-Utils install and run `download_public_data data` from the search directory to enable the backup. The existing `use_gemini` argument controls step enrichment, independently of route planning. Free-text `user_constraints` are sent to Gemini on every turn but are not programmatically verified; backup routes explicitly flag that limitation. `progress_callback(stage, detail)` and the returned `agent_trace` expose planning, repair, and enrichment progress.
 
 The notebook installs Reaction-Utils with the engine using `--no-deps` because its published metadata would otherwise downgrade `urllib3` to a vulnerable 1.x release. RetroAI declares the ONNX engine's required libraries itself. The package also permits protobuf 5.29.6 because published `ord-schema` wheels require protobuf below 6; pinning protobuf to 6.31.1 or newer would make the base install unsatisfiable.
 
@@ -112,14 +114,15 @@ python -m pytest -m benchmark \
 ```text
 Retrosynthesis_Agent.ipynb
 `- retroai.ui.workbench.launch_workbench()
-   |- initialize one WorkbenchState, the AiZynthFinder facade, and the ORD validator
+   |- initialize one WorkbenchState and the ORD validator
    |- register the Colab callbacks used by the embedded HTML/JavaScript UI
    `- render the workbench
 
 Synthesis callback
 `- _Workbench._cb_run_synthesis()
    `- retroai.engine.pipeline.run_retrosynthesis_pipeline()
-      |- engine.aizynth: get_finder(), harvest templates, flatten routes
+      |- engine.gemini_planner: propose, check, and repair structured routes
+      |- engine.aizynth: optionally get_finder(), harvest templates, and flatten routes
       |- ord.validator: prefetch/index precedents and validate steps
       |- ai.classifier: classify steps with RDKit, then optional Gemini
       |- ord.validator.score_route(): aggregate route evidence
@@ -133,7 +136,7 @@ Manual reaction callback
 CbyD ingestion (optional/offline)
 `- python -m retroai.cbyd.ingest
    |- cbyd.parser: normalize CbyD steps, yields, conditions, and spectator groups
-   |- cbyd.advisor: stereochemical risk and chiral-pool/auxiliary alternatives
+   |- ord.stereo_advisor: stereochemical risk and chiral-pool/auxiliary alternatives
    `- cbyd.ingest: deduplicate into cbyd_reactions and record release/schema metadata
 
 Prebuilt CbyD sync (Colab/default)
@@ -165,10 +168,14 @@ Colab callback behavior belongs in `ui`.
 | `retroai/__init__.py` | Package bootstrap | Imports `core.config` first so thread limits and the ONNX `InferenceSession` patch are installed before engine imports. Keep this file side-effect-light. |
 | `retroai/core/config.py` | Process setup, credentials, and active Gemini settings | `get_secret()`, `set_active_genai_settings()`, `GEMINI_MODEL_CATALOG`, and ONNX memory options. This module is the import-time configuration exception. |
 | `retroai/core/state.py` | One workbench session's mutable state | `WorkbenchState`, `active_route_steps()`, search defaults, route results, caches, stock, and canvas state. Pass the instance explicitly; do not replace it with notebook or module globals. |
-| `retroai/core/schemas.py` | Shared structured-output schemas and normalization | Pydantic models for condition rankings, stoichiometry, step classifications, and strategy summaries; clamps safety/yield at the schema boundary. |
+| `retroai/core/schemas.py` | Shared structured-output schemas and normalization | Pydantic models for route proposals, condition rankings, stoichiometry, step classifications, and strategy summaries; clamps safety/yield at the schema boundary. |
 | `retroai/core/chem_utils.py` | Reusable RDKit molecule and reaction analytics | Primary-molecule extraction, descriptors, SVG cards, byproduct guesses, LC-MS ions, workup predictions, lazy SAScore/SPS complexity jumps, and configuration-aware stereochemical comparison. Use here for chemistry logic needed by more than one upper layer. |
+| `retroai/core/guardrails.py` | Reaction and graph checks | Concrete SMILES parsing, explicit heavy-atom balance, optional mapping checks, SMARTS compatibility warnings, and the longest linear sequence. |
 | `retroai/core/resolver.py` | Chemical identifier resolution | `_resolve_chemical_identifier()` handles direct structures plus explicit network lookups for external identifiers. |
 | `retroai/engine/aizynth.py` | AiZynthFinder lifecycle, templates, stock, and cleanup | `get_finder()`, `_harvest_uspto_templates_from_finder()`, `_flatten_reaction_tree()`, `cleanup_aizynth_memory()`, and `register_custom_lab_stock()`. Finder loading remains lazy and requires `data/config.yml`. |
+| `retroai/engine/gemini_models.py` | Dynamic model discovery | `fetch_available_gemini_models()` queries the Gemini API only when called and uses the curated catalog offline. |
+| `retroai/engine/gemini_planner.py` | Primary route planning | `plan_gemini_routes()` validates structured proposals and repairs rejected routes before evidence enrichment. |
+| `retroai/engine/stock.py` | Starting-material coverage | Shared lab/common/ZINC stock reporting without loading search models. |
 | `retroai/engine/pipeline.py` | End-to-end route search and route-level scoring | `run_retrosynthesis_pipeline()`, `compute_composite_route_score()`, and result compaction. This is the orchestration seam between search, classification, ORD evidence, stock, and state. |
 | `retroai/ord/fingerprints.py` | Reaction fingerprints and chemical matching | Packed RDKit/DRFP fingerprints, functional-group deltas, medicinal-chemistry family classification, progressive semantic/MCS SMARTS tiers, gate decisions, and compact online-search core extraction. Add chemistry-admission rules here, not in the UI. |
 | `retroai/ord/parser.py` | ORD protobuf-to-record normalization | `parse_ord_reaction_protobuf()` desalts and canonicalizes species, classifies spectators, extracts yield/conditions/provenance, normalizes stoichiometry, and precomputes indexed features. Its output is a DuckDB row contract. |
@@ -176,7 +183,7 @@ Colab callback behavior belongs in `ui`.
 | `retroai/ord/index_sync.py` | Optional prebuilt index distribution | Manifest/schema validation, checksum-verified atomic asset downloads, CbyD table installation, and graceful ORD-only fallback. Importing this module performs no network or filesystem writes. |
 | `retroai/cbyd/parser.py` | CbyD normalization and condition parsing | CbyD step validation, canonical/desalted deduplication, structured yield/condition fields, spectator survival tags, and deterministic hazard flags. |
 | `retroai/cbyd/ingest.py` | Optional CbyD DuckDB ingestion | CLI/function for route JSON ingestion, mapping-confidence/route-tree filtering, deduplication, `cbyd_reactions`, and release metadata. |
-| `retroai/cbyd/advisor.py` | Stereochemical controls and CbyD alternatives | Flags uncontrolled creation/inversion, queries annotated stereoselective precedents, and exposes a curated chiral-pool/auxiliary catalog. |
+| `retroai/ord/stereo_advisor.py` | Stereochemical controls and CbyD alternatives | Flags uncontrolled creation/inversion, queries annotated stereoselective precedents, and exposes a curated chiral-pool/auxiliary catalog. The previous `retroai/cbyd/advisor.py` path re-exports that API. |
 | `.github/workflows/build-indexes.yml` | Rolling prebuilt reaction indexes | Weekly/manual upstream CbyD release detection, pinned-schema ingestion, read-only validation, manifest generation, and `indexes-latest` asset replacement. |
 | `retroai/ai/gemini_client.py` | Gemini client/configuration and fallback calls | `get_gemini_client()`, `_build_genai_config()`, and `call_gemini_with_config()`. Keep model selection and retry behavior here. |
 | `retroai/ai/classifier.py` | Step-level RDKit/ORD/Gemini enrichment | `rdkit_classify_step()`, `batch_classify_with_gemini()`, `_classify_route_steps()`, concrete family-specific unvalidated baselines, condition ranking, stoichiometry transfer, evidence context, and the per-state enrichment cache. RDKit/ORD baseline must remain usable without Gemini. |
@@ -222,7 +229,7 @@ Colab callback behavior belongs in `ui`.
 | Change ORD protobuf normalization or indexed fields | `retroai/ord/parser.py` | Update validator schema migration/backfill, bulk ingestion, and parser/migration tests together. |
 | Change CbyD route normalization or release ingestion | `retroai/cbyd/parser.py` and `retroai/cbyd/ingest.py` | Preserve route-tree flag filtering, canonical deduplication, release metadata, and validator compatibility. |
 | Change prebuilt index compatibility or release delivery | `retroai/ord/index_sync.py`, `.github/workflows/build-indexes.yml`, and `pyproject.toml` | Bump `INDEX_SCHEMA_VERSION`, keep producer/consumer DuckDB ranges aligned, preserve atomic CbyD-only installation, and cover manifest/checksum fallback offline. |
-| Change complexity key-step or stereochemical advice | `retroai/core/chem_utils.py`, `retroai/engine/pipeline.py`, and `retroai/cbyd/advisor.py` | Keep the LLS payload JSON-like, preserve lazy RDKit imports, route stereochemical decisions through the evidence gate, and render risks in the existing failure panel. |
+| Change complexity key-step or stereochemical advice | `retroai/core/chem_utils.py`, `retroai/engine/pipeline.py`, and `retroai/ord/stereo_advisor.py` | Keep the LLS payload JSON-like, preserve lazy RDKit imports, route stereochemical decisions through the evidence gate, and render risks in the existing failure panel. |
 | Add an AI-enriched step field or citation rule | `retroai/core/schemas.py` and `retroai/ai/classifier.py` | Revalidate the returned object, enforce evidence allowlists, then consume it in `retroai/ui/workbench.py`. |
 | Add chemistry analytics used across tabs | `retroai/core/chem_utils.py` | Call from AI/UI rather than duplicating RDKit logic; extend `tests/test_chem_utils.py`. |
 | Add or rename a frontend action | `retroai/ui/workbench.py` | Keep the JavaScript `invokeFunction(...)` name aligned with the Python callback registration and runtime callback test. |
@@ -242,9 +249,9 @@ Colab callback behavior belongs in `ui`.
 4. Keep "no gated precedent" distinct from low-yield precedent evidence. Unvalidated steps
    must not acquire a synthetic empirical yield or success-shaped ORD data. They may carry a
    separately labeled scenario yield for scaled planning, never for evidence scoring.
-5. Gemini output is enrichment, not the evidence authority. Step responses must pass Pydantic
-   validation and citation checks in `ai/classifier.py`; an unavailable client falls back to
-   the RDKit/ORD baseline.
+5. Gemini route proposals and enrichment are not evidence. Route proposals pass chemistry
+   and graph checks in `engine/gemini_planner.py`. Step enrichment passes schema/citation
+   checks in `ai/classifier.py` and falls back to the RDKit/ORD baseline without Gemini.
 6. Pass `WorkbenchState` and route steps explicitly across layers. `latest_retro_results` and
    caches are session-local, while model/database singletons are lazy and cached.
 7. Keep generated model, Ketcher, DuckDB, and notebook output artifacts under `data/` or

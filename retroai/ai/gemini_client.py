@@ -5,7 +5,7 @@ from typing import Optional
 from google import genai
 from google.genai import types
 
-from retroai.core.config import ACTIVE_GENAI_SETTINGS, GEMINI_MODEL_CATALOG, get_secret
+from retroai.core.config import ACTIVE_GENAI_SETTINGS, gemini_model_spec, get_secret
 
 _GEMINI_CLIENT = None
 _CBYD_EVIDENCE_GUARDRAIL = (
@@ -58,7 +58,7 @@ def _build_genai_config(
         cfg_kwargs["tools"] = tools
 
     if include_thinking:
-        spec = GEMINI_MODEL_CATALOG.get(model_name, GEMINI_MODEL_CATALOG["gemini-3.8-flash"])
+        spec = gemini_model_spec(model_name)
         lvl = (thinking_level or spec["default_thinking"]).lower()
         try:
             if spec["family"] == "gemini-2.5":

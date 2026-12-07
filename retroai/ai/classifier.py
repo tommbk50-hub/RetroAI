@@ -18,7 +18,6 @@ from retroai.core.chem_utils import (
     rdkit_predict_lcms_ions,
     rdkit_predict_workup_properties,
 )
-from retroai.cbyd.advisor import advise_stereochemical_control
 from retroai.core.config import ACTIVE_GENAI_SETTINGS
 from retroai.core.schemas import (
     ReagentStoichItem,
@@ -29,6 +28,7 @@ from retroai.core.schemas import (
 from retroai.core.state import WorkbenchState
 from retroai.ord.fingerprints import _parse_reaction_mols, classify_reaction_family
 from retroai.ord.parser import _CANON_SMILES_TO_NAME
+from retroai.ord.stereo_advisor import advise_stereochemical_control
 from retroai.ord.validator import ORDRetrosynthesisValidator, get_ord_validator
 
 from .gemini_client import call_gemini_with_config, get_gemini_client

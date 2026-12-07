@@ -12,39 +12,7 @@ from retroai.core.config import get_process_ram_mb
 from retroai.core.state import WorkbenchState
 from retroai.ord.fingerprints import _parse_reaction_mols, _reverse_reaction
 
-
-COMMON_LAB_REAGENTS = {
-    "MeI": "CI",
-    "Br2": "BrBr",
-    "I2": "II",
-    "H2O2": "OO",
-    "SOCl2": "O=S(Cl)Cl",
-    "H2O": "O",
-    "NH3": "N",
-    "Ac2O": "CC(=O)OC(C)=O",
-    "MsCl": "CS(=O)(=O)Cl",
-    "TMSCl": "C[Si](C)(C)Cl",
-}
-
-
-@lru_cache(maxsize=1)
-def _common_lab_reagent_keys() -> tuple[set[str], set[str]]:
-    smiles, inchikeys = set(), set()
-    for raw in COMMON_LAB_REAGENTS.values():
-        mol = Chem.MolFromSmiles(raw)
-        if mol is not None:
-            smiles.add(Chem.MolToSmiles(mol))
-            inchikeys.add(Chem.MolToInchiKey(mol))
-    return smiles, inchikeys
-
-
-def is_common_lab_reagent(smiles: str) -> bool:
-    """Return whether a valid SMILES is in the ubiquitous-reagent allowlist."""
-    mol = Chem.MolFromSmiles((smiles or "").strip())
-    if mol is None:
-        return False
-    smiles_set, inchikey_set = _common_lab_reagent_keys()
-    return Chem.MolToSmiles(mol) in smiles_set or Chem.MolToInchiKey(mol) in inchikey_set
+from .stock import COMMON_LAB_REAGENTS, _common_lab_reagent_keys, is_common_lab_reagent as is_common_lab_reagent
 
 
 def configure_finder_runtime_stock(finder, *, state: WorkbenchState) -> int:

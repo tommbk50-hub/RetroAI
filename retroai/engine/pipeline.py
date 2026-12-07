@@ -1,12 +1,14 @@
 """Orchestrate and score retrosynthesis routes."""
 
+import logging
 from typing import List, Optional
 
 from rdkit import Chem
 
 from retroai.ai.classifier import _classify_route_steps, _route_step_key, classify_step_strategy_role
 from retroai.core.chem_utils import _canonical_molecule_smiles, _extract_primary_smiles, rdkit_reaction_complexity
-from retroai.core.config import ACTIVE_GENAI_SETTINGS, get_process_ram_mb
+from retroai.core.config import ACTIVE_GENAI_SETTINGS, get_process_ram_mb, set_active_genai_settings
+from retroai.core.guardrails import check_atom_balance, check_condition_compatibility, parse_molecule_smiles, route_graph_metrics
 from retroai.core.state import WorkbenchState
 from retroai.ord.validator import ORDRetrosynthesisValidator, get_ord_validator
 
@@ -16,51 +18,17 @@ from .aizynth import (
     cleanup_aizynth_memory,
     configure_finder_runtime_stock,
     get_finder,
-    is_common_lab_reagent,
 )
+from .gemini_planner import ProgressCallback, canonical_route_key, plan_gemini_routes
+from .stock import _common_lab_reagent_keys, summarize_starting_materials
 
+_LOG = logging.getLogger(__name__)
 KEY_STEP_SASCORE_THRESHOLD = 0.658
 KEY_STEP_SPS_THRESHOLD = 160.0
 
 
 def _longest_linear_step_indices(steps: list[dict]) -> list[int]:
-    by_index = {
-        int(step.get("step_index")): step
-        for step in steps
-        if step.get("step_index") is not None
-    }
-    if not by_index:
-        return []
-    child_indices = {
-        int(child)
-        for step in by_index.values()
-        for child in step.get("precursor_steps") or []
-        if int(child) in by_index
-    }
-    if not child_indices and len(by_index) > 1:
-        return [int(step["step_index"]) for step in steps if step.get("step_index") is not None]
-    roots = [index for index in by_index if index not in child_indices] or list(by_index)
-    memo = {}
-
-    def longest_from(index):
-        if index in memo:
-            return memo[index]
-        children = [
-            int(child) for child in by_index[index].get("precursor_steps") or []
-            if int(child) in by_index
-        ]
-        path = [index]
-        if children:
-            child_paths = [longest_from(child) for child in children]
-            path += min(
-                child_paths,
-                key=lambda candidate: (-len(candidate), candidate),
-            )
-        memo[index] = path
-        return path
-
-    candidates = [longest_from(root) for root in roots]
-    return min(candidates, key=lambda candidate: (-len(candidate), candidate)) if candidates else []
+    return route_graph_metrics(steps, assume_linear=True)["lls_step_indices"]
 
 
 def _organic_reaction_endpoints(forward_smiles: str) -> tuple[str, str]:
@@ -145,7 +113,8 @@ def detect_unproductive_loops(steps: list[dict]) -> list[dict]:
 def annotate_route_strategy(route: dict) -> dict:
     """Attach LLS complexity jumps, key-step tags, and loop penalties to a route."""
     steps = route.get("steps", [])
-    lls_indices = _longest_linear_step_indices(steps)
+    graph_metrics = route_graph_metrics(steps, assume_linear=True)
+    lls_indices = graph_metrics["lls_step_indices"]
     lls_set = set(lls_indices)
     profile = []
     for step in steps:
@@ -194,7 +163,7 @@ def annotate_route_strategy(route: dict) -> dict:
             max(0.0, (entry["delta_sps"] or 0.0) / KEY_STEP_SPS_THRESHOLD),
         ))
     route.update({
-        "lls_step_indices": lls_indices,
+        **graph_metrics,
         "lls_length": len(lls_indices),
         "strategic_key_step_indices": [entry["step_index"] for entry in key_steps],
         "strategic_key_step_count": len(key_steps),
@@ -268,6 +237,64 @@ def compute_composite_route_score(route: dict, ranking_mode: str = "balanced") -
     return round(max(0.0, raw - risk_pen - hte_fail_pen - loop_pen), 4)
 
 
+def _search_aizynth_routes(
+    target: str, *, state: WorkbenchState, algorithm: str, max_transforms: int,
+    time_limit: int, iteration_limit: int, return_first: bool, cutoff_cumulative: float,
+    lock: Chem.Mol | None, common_reagents: set[str],
+) -> list[dict]:
+    """Extract compact backup routes and release all search trees before enrichment."""
+    finder = get_finder()
+    cleanup_aizynth_memory(finder, trim_ipython_history=False, state=state)
+    try:
+        configure_finder_runtime_stock(finder, state=state)
+        cfg = finder.config.search
+        cfg.algorithm = "aizynthfinder.search.retrostar.search_tree.SearchTree" if algorithm == "retrostar" else "mcts"
+        cfg.max_transforms = max_transforms
+        cfg.time_limit = time_limit
+        cfg.iteration_limit = iteration_limit
+        cfg.return_first = bool(return_first)
+        uspto = getattr(getattr(finder.config, "expansion_policy", None), "uspto", None)
+        if uspto is not None:
+            uspto.cutoff_cumulative = float(cutoff_cumulative)
+        finder.target_smiles = target
+        finder.tree_search()
+        finder.build_routes()
+
+        node_templates = {}
+        _harvest_uspto_templates_from_finder(finder, node_templates, state=state)
+        routes = []
+        for raw in finder.routes:
+            tree = raw["reaction_tree"]
+            steps = _flatten_reaction_tree(tree, node_templates)
+            if not steps:
+                continue
+            if lock is not None and not any(
+                mol.HasSubstructMatch(lock, useChirality=True)
+                for node in tree.molecules()
+                if (mol := Chem.MolFromSmiles(node.smiles)) is not None and _canonical_molecule_smiles(mol) != target
+            ):
+                continue
+            leaves = list(tree.leafs())
+            zinc = {
+                Chem.MolToInchiKey(mol) for leaf in leaves
+                if tree.in_stock(leaf) and (mol := Chem.MolFromSmiles(leaf.smiles)) is not None
+            }
+            materials = summarize_starting_materials(
+                (leaf.smiles for leaf in leaves), lab_stock=state.custom_lab_stock_smiles,
+                lab_stock_inchikeys=state.custom_lab_stock_inchikeys, common_lab_reagents=common_reagents,
+                zinc_matches=zinc,
+            )
+            routes.append({
+                "source": "aizynth", "steps": steps, "starting_materials": materials,
+                "is_solved": bool(tree.is_solved) or materials["in_stock_count"] == materials["total_leaves"],
+                "state_score": round(float(raw["score"].get("state score", 0.0)), 4),
+                "guardrail_warnings": [],
+            })
+        return routes
+    finally:
+        cleanup_aizynth_memory(finder, trim_ipython_history=True, state=state)
+
+
 def run_retrosynthesis_pipeline(
     target_smiles: str,
     ranking_mode: str = "balanced",
@@ -286,142 +313,147 @@ def run_retrosynthesis_pipeline(
     *,
     state: WorkbenchState | None = None,
     ord_validator: ORDRetrosynthesisValidator | None = None,
+    use_gemini_planner: bool = True,
+    use_aizynth_backup: bool = False,
+    user_constraints: str | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> dict:
-    """
-    Executes AiZynthFinder tree search, prefetches live online ORD precedents in parallel,
-    validates every step against DuckDB, and purges tree RAM immediately.
-    """
-    clean_target = _extract_primary_smiles(target_smiles)
-    mol = Chem.MolFromSmiles(clean_target)
-    if mol is None:
-        return {"error": f"Invalid target SMILES: {target_smiles}", "routes": []}
-    canon_target = Chem.MolToSmiles(mol)
-
+    """Plan with Gemini before any opt-in AiZynthFinder search, then enrich and score."""
     if state is None:
         state = WorkbenchState()
-    finder = get_finder()
-    if ord_validator is None:
-        ord_validator = get_ord_validator()
-    cleanup_aizynth_memory(finder, trim_ipython_history=False, state=state)
-    configure_finder_runtime_stock(finder, state=state)
+    state.agent_trace = []
 
-    cfg = finder.config.search
-    if "retro" in (search_algorithm or "").lower():
-        cfg.algorithm = "aizynthfinder.search.retrostar.search_tree.SearchTree"
-    else:
-        cfg.algorithm = "mcts"
-    cfg.max_transforms = int(max_transforms)
-    cfg.time_limit = int(time_limit)
-    cfg.iteration_limit = int(iteration_limit)
-    cfg.return_first = bool(return_first)
-    try:
-        finder.config.expansion_policy.uspto.cutoff_cumulative = float(cutoff_cumulative)
-    except Exception:
-        pass
+    def emit(stage: str, detail: str) -> None:
+        state.agent_trace.append({"stage": stage, "detail": detail})
+        if progress_callback is not None:
+            progress_callback(stage, detail)
 
-    finder.target_smiles = canon_target
-    processed_routes = []
-    excl_tokens = [x.strip().lower() for x in (exclude_reaction_names or []) if x.strip()]
+    def fail(message: str) -> dict:
+        _LOG.warning("%s", message)
+        emit("error", message)
+        state.latest_retro_results = {"error": message, "routes": [], "agent_trace": list(state.agent_trace)}
+        return state.latest_retro_results
+
+    mol = parse_molecule_smiles(_extract_primary_smiles(target_smiles))
+    if mol is None:
+        return fail(f"Invalid target SMILES: {target_smiles}")
+    canon_target = _canonical_molecule_smiles(mol)
     lock_smarts = (lock_substructure_smarts or state.canvas_lock_smarts).strip()
     lock_pat = Chem.MolFromSmarts(lock_smarts) if lock_smarts else None
+    if lock_smarts and lock_pat is None:
+        return fail(f"Invalid locked fragment SMARTS: {lock_smarts}")
+    max_transforms, max_routes = int(max_transforms), int(max_routes)
+    if min(max_transforms, max_routes) < 1:
+        return fail("Step and route limits must both be positive.")
+    backup_enabled = use_aizynth_backup or state.use_aizynth_backup
+    if not use_gemini_planner and not backup_enabled:
+        return fail("No route planner is enabled.")
+    if state.selected_gemini_model:
+        set_active_genai_settings(state.selected_gemini_model)
+    if user_constraints is not None:
+        state.user_constraints = user_constraints
+    constraints = state.user_constraints
+    excl_tokens = [x.strip().casefold() for x in (exclude_reaction_names or []) if x.strip()]
+    algorithm = "retrostar" if "retro" in (search_algorithm or "").lower() else "mcts"
+    common_reagents = _common_lab_reagent_keys()[0] if state.retro_search_params.get("use_common_lab_reagents", True) else set()
+    state.step_templates.clear()
+
+    candidates = []
+    if use_gemini_planner:
+        candidates.extend(plan_gemini_routes(
+            canon_target, max_transforms, max_routes=1 if return_first else max_routes, locked_fragment=lock_smarts,
+            user_constraints=constraints, excluded_reaction_names=excl_tokens,
+            registered_lab_stock=state.custom_lab_stock_smiles, registered_lab_inchikeys=state.custom_lab_stock_inchikeys,
+            common_lab_reagents=common_reagents, progress_callback=emit,
+        ))
+    if backup_enabled:
+        emit("aizynth_backup", "Searching with the optional AiZynthFinder engine.")
+        try:
+            backup_routes = _search_aizynth_routes(
+                canon_target, state=state, algorithm=algorithm, max_transforms=max_transforms,
+                time_limit=int(time_limit), iteration_limit=int(iteration_limit), return_first=return_first,
+                cutoff_cumulative=cutoff_cumulative, lock=lock_pat, common_reagents=common_reagents,
+            )
+        except (ImportError, OSError, RuntimeError) as exc:
+            _LOG.warning("AiZynthFinder backup unavailable: %s", exc)
+            emit("aizynth_unavailable", f"Backup unavailable ({type(exc).__name__}).")
+        else:
+            candidates.extend(backup_routes)
+            emit("aizynth_planned", f"Found {len(backup_routes)} backup route(s).")
+
+    unique_routes = {}
+    for route in candidates:
+        unique_routes.setdefault(canonical_route_key(route["steps"]), route)
+    emit("merge", f"{len(unique_routes)} distinct route(s) from {len(candidates)} candidate(s).")
+    all_steps = [step for route in unique_routes.values() for step in route["steps"]]
     ord_prefetch_stats = {"queried_steps": 0, "added_records": 0, "elapsed_sec": 0.0}
-
-    try:
-        finder.tree_search()
-        finder.build_routes()
-        node_templates = {}
-        all_fwd_smiles = _harvest_uspto_templates_from_finder(finder, node_templates, state=state)
-        raw_routes = list(finder.routes)
-        route_steps = [_flatten_reaction_tree(r["reaction_tree"], node_templates) for r in raw_routes]
-        all_steps = [step for steps in route_steps for step in steps]
-
-        # Fetch online ORD candidates in parallel, then validate on the notebook thread.
+    step_lookup = {}
+    if all_steps:
+        if ord_validator is None:
+            ord_validator = get_ord_validator()
+        emit("ord_validation", f"Checking ORD evidence for {len(all_steps)} route step(s).")
         if state.retro_search_params.get("validate_ord", True):
             ord_prefetch_stats = ord_validator.batch_prefetch_online_ord(
-                all_fwd_smiles,
+                list(dict.fromkeys(step["forward_smiles"] for step in all_steps)),
                 max_workers=4,
                 limit_per_step=20,
                 wall_timeout_sec=15.0,
                 route_steps=all_steps,
             )
-
+        emit("classification", "Classifying transformations and assessing stereochemical risks.")
         step_lookup = _classify_route_steps(all_steps, use_gemini, state=state, ord_validator=ord_validator)
 
-        for r, steps in zip(raw_routes, route_steps):
-            rxn_tree = r["reaction_tree"]
-            state_score = float(r["score"].get("state score", 0.0))
-            if not steps:
-                continue
-            if lock_pat is not None:
-                keep = any(
-                    Chem.MolFromSmiles(m.smiles) and Chem.MolFromSmiles(m.smiles).HasSubstructMatch(lock_pat)
-                    for m in rxn_tree.molecules() if m.smiles != canon_target
-                )
-                if not keep:
-                    continue
-            steps_data = []
-            banned_hit = False
-            for step in steps:
-                cls_info = dict(step_lookup[_route_step_key(step)])
-                cls_info.pop("gemini_tag", None)
-
-                rxn_label_low = (cls_info.get("reaction_name", "") + " " + cls_info.get("typical_conditions", "")).lower()
-                if any(tok in rxn_label_low for tok in excl_tokens):
-                    banned_hit = True
-                    break
-                steps_data.append({**cls_info, **step})
-            if banned_hit or not steps_data:
-                continue
-
-            ord_route_eval = ord_validator.score_route([s["forward_smiles"] for s in steps_data],
-                                                       step_reports=[s["ord_validation"] for s in steps_data])
-
-            precursors = []
-            in_stock_cnt = 0
-            for leaf in rxn_tree.leafs():
-                l_smi = leaf.smiles
-                l_mol = Chem.MolFromSmiles(l_smi)
-                ikey = Chem.MolToInchiKey(l_mol) if l_mol else ""
-                common_reagent = (
-                    bool(state.retro_search_params.get("use_common_lab_reagents", True))
-                    and is_common_lab_reagent(l_smi)
-                )
-                if l_smi in state.custom_lab_stock_smiles or (ikey and ikey in state.custom_lab_stock_inchikeys):
-                    src, tier = "Lab Stock", "$0 On-Shelf"
-                    in_stock_cnt += 1
-                elif common_reagent:
-                    src, tier = "Common Lab Reagent", "$0 Allowlist"
-                    in_stock_cnt += 1
-                elif rxn_tree.in_stock(leaf):
-                    src, tier = "ZINC Stock", "Commercial"
-                    in_stock_cnt += 1
-                else:
-                    src, tier = "Not in Stock", "Custom Synthesis"
-                precursors.append({"smiles": l_smi, "source": src, "cost_tier": tier})
-            avg_safe = sum(s["safety_green_score"] for s in steps_data) / max(1, len(steps_data))
-            risk_cnt = sum(
-                1 for s in steps_data
-                if s.get("selectivity_warning", "None") != "None"
-                or s.get("stereochemical_control_risk", "None") != "None"
+    if unique_routes:
+        emit("scoring", "Scoring routes using stock, chemistry, and ORD evidence.")
+    processed_routes = []
+    for route in unique_routes.values():
+        steps_data = []
+        warnings = list(route["guardrail_warnings"])
+        for step in route["steps"]:
+            cls_info = dict(step_lookup[_route_step_key(step)])
+            cls_info.pop("gemini_tag", None)
+            label = " ".join((cls_info.get("reaction_name", ""), cls_info.get("typical_conditions", ""),
+                              step.get("reaction_name", ""), step.get("conditions", ""))).casefold()
+            if any(token in label for token in excl_tokens):
+                break
+            enriched = {**cls_info, **step}
+            if route["source"] == "gemini":
+                # Preserve the proposal without replacing the classifier's evidence-backed label.
+                enriched["proposed_reaction_name"] = step["reaction_name"]
+                enriched["reaction_name"] = cls_info.get("reaction_name") or step["reaction_name"]
+            else:
+                step_warnings = check_atom_balance(step["forward_smiles"])
+                step_warnings.extend(check_condition_compatibility(
+                    step["forward_smiles"], cls_info.get("typical_conditions", ""), cls_info.get("reaction_name", ""),
+                ))
+                enriched.update(source="aizynth", guardrail_warnings=step_warnings)
+                warnings.extend(dict(warning, step_index=step["step_index"]) for warning in step_warnings)
+            steps_data.append(enriched)
+        else:
+            if constraints and route["source"] == "aizynth":
+                warnings.append({
+                    "code": "user_constraints_unverified",
+                    "message": "AiZynthFinder does not enforce free-text user constraints.",
+                })
+            ord_route_eval = ord_validator.score_route(
+                [s["forward_smiles"] for s in steps_data], step_reports=[s["ord_validation"] for s in steps_data],
             )
             route_entry = {
-                "is_solved": bool(rxn_tree.is_solved) or (in_stock_cnt == len(precursors)),
-                "state_score": round(state_score, 4),
+                "state_score": 0.0,
+                **route,
+                "guardrail_warnings": warnings,
                 "step_count": len(steps_data),
-                "avg_safety_score": round(avg_safe, 2),
-                "selectivity_risk_count": risk_cnt,
+                "avg_safety_score": round(sum(s["safety_green_score"] for s in steps_data) / len(steps_data), 2),
+                "selectivity_risk_count": sum(
+                    s.get("selectivity_warning", "None") != "None" or s.get("stereochemical_control_risk", "None") != "None"
+                    for s in steps_data
+                ),
                 "ord_empirical_confidence": ord_route_eval["ord_empirical_confidence"],
                 "ord_geometric_confidence": ord_route_eval["ord_geometric_confidence"],
                 "ord_confidence_100": ord_route_eval["ord_confidence_100"],
-                "ord_bottleneck_step": ord_route_eval["bottleneck_step_index"],
+                "ord_bottleneck_step": steps_data[ord_route_eval["bottleneck_step_index"] - 1]["step_index"],
                 "ord_mean_yield_pct": ord_route_eval["ord_mean_yield_pct"],
                 "ord_max_hte_fail_pct": ord_route_eval["ord_max_hte_fail_pct"],
-                "starting_materials": {
-                    "total_leaves": len(precursors),
-                    "in_stock_count": in_stock_cnt,
-                    "overall_cost_tier": "All In-Stock" if in_stock_cnt == len(precursors) else "Partial Stock",
-                    "precursors": precursors,
-                },
                 "steps": steps_data,
             }
             annotate_route_strategy(route_entry)
@@ -429,12 +461,8 @@ def run_retrosynthesis_pipeline(
             route_entry["score"] = route_entry["composite_score"]
             processed_routes.append(route_entry)
 
-        del raw_routes
-    finally:
-        cleanup_aizynth_memory(finder, trim_ipython_history=True, state=state)
-
     processed_routes.sort(key=lambda x: (x["is_solved"], x["composite_score"]), reverse=True)
-    processed_routes = processed_routes[: int(max_routes)]
+    processed_routes = processed_routes[:max_routes]
     for i, r_i in enumerate(processed_routes):
         dominated = False
         for j, r_j in enumerate(processed_routes):
@@ -456,19 +484,25 @@ def run_retrosynthesis_pipeline(
         r_i["is_pareto_optimal"] = not dominated
         r_i["is_pareto"] = not dominated
 
-    state.latest_retro_results = deduplicate_retro_state({
+    emit("complete", f"Returning {len(processed_routes)} ranked route(s).")
+    result = {
         "target_smiles": canon_target,
         "ranking_mode": ranking_mode,
-        "search_algorithm": "retrostar" if "retro" in str(cfg.algorithm).lower() else "mcts",
+        "search_algorithm": algorithm,
         "is_solved": any(r["is_solved"] for r in processed_routes),
         "target_scale_grams": float(target_scale_grams),
         "locked_substructure_smarts": lock_smarts,
         "excluded_reactions": excl_tokens,
         "genai_model": ACTIVE_GENAI_SETTINGS.get("model", "gemini-3.8-flash"),
         "genai_thinking": ACTIVE_GENAI_SETTINGS.get("thinking_level", "medium"),
-        "ord_index_size": ord_validator.get_index_size(),
+        "ord_index_size": ord_validator.get_index_size() if ord_validator is not None else 0,
         "ord_prefetch_stats": ord_prefetch_stats,
         "routes": processed_routes,
+        "agent_trace": list(state.agent_trace),
         "ram_mb_after_cleanup": get_process_ram_mb(),
-    })
+    }
+    if not processed_routes:
+        unavailable = [event["detail"] for event in state.agent_trace if event["stage"].endswith("_unavailable")]
+        result["error"] = "No routes satisfied the current constraints." + (" " + "; ".join(unavailable) if unavailable else "")
+    state.latest_retro_results = deduplicate_retro_state(result)
     return state.latest_retro_results

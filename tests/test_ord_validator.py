@@ -692,8 +692,9 @@ def test_pipeline_applies_templates_and_lab_stock_without_leaking_canvas_locks(t
     state = WorkbenchState()
     state.retro_search_params["validate_ord"] = False
     aizynth.register_custom_lab_stock(["CCO"], state=state)
+    search_options = {"use_gemini": False, "use_gemini_planner": False, "use_aizynth_backup": True}
 
-    results = pipeline.run_retrosynthesis_pipeline("CC=O", use_gemini=False, state=state, ord_validator=validator)
+    results = pipeline.run_retrosynthesis_pipeline("CC=O", state=state, ord_validator=validator, **search_options)
 
     assert results is state.latest_retro_results
     assert results["is_solved"]
@@ -704,14 +705,14 @@ def test_pipeline_applies_templates_and_lab_stock_without_leaking_canvas_locks(t
     assert finder.routes == []
 
     state.canvas_lock_smarts = "[N]"
-    locked = pipeline.run_retrosynthesis_pipeline("CC=O", use_gemini=False, state=state, ord_validator=validator)
+    locked = pipeline.run_retrosynthesis_pipeline("CC=O", state=state, ord_validator=validator, **search_options)
     assert locked["locked_substructure_smarts"] == "[N]"
     assert locked["routes"] == []
 
     other_state = WorkbenchState()
     other_state.retro_search_params["validate_ord"] = False
     unlocked = pipeline.run_retrosynthesis_pipeline(
-        "CC=O", use_gemini=False, state=other_state, ord_validator=validator
+        "CC=O", state=other_state, ord_validator=validator, **search_options
     )
     assert unlocked["locked_substructure_smarts"] == ""
     assert len(unlocked["routes"]) == 1
